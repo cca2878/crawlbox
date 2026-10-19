@@ -1,6 +1,6 @@
 module github.com/cca2878/crawlbox
 
-go 1.26.6
+go 1.26.9
 
 require (
 	github.com/extism/go-pdk v1.1.3

@@ -12,7 +12,7 @@ make integration    # builds fixed Kopia CLI; runs an authenticated real server 
 make vuln
 ```
 
-Requires Go 1.26.6, Linux, make, Python 3, Bash, jq, OpenSSL, util-linux and network access for locked module downloads. Integration tests generate their own local repository, server certificate and test credentials; they do not contact an upstream collection service. Tests without `FIXTURE_WASM`/`KOPIA_BIN` skip the explicit integration cases; `make integration` supplies both. CI executes on native amd64 and arm64 runners. The module path is a local project identity; no GitHub remote is needed to build.
+Requires Go 1.26.9, Linux, make, Python 3, Bash, jq, OpenSSL, util-linux and network access for locked module downloads. Integration tests generate their own local repository, server certificate and test credentials; they do not contact an upstream collection service. Tests without `FIXTURE_WASM`/`KOPIA_BIN` skip the explicit integration cases; `make integration` supplies both. CI executes on native amd64 and arm64 runners. The module path is a local project identity; no GitHub remote is needed to build.
 
 ## Deploy
 
