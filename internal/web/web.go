@@ -21,6 +21,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -271,6 +272,16 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, kind string) 
 		return
 	}
 	name := chi.URLParam(r, "*")
+	// chi routes on RawPath when present. Decode that representation once;
+	// URL.Path has already been decoded and may contain literal percent escapes.
+	if r.URL.RawPath != "" {
+		var err error
+		name, err = url.PathUnescape(name)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+	}
 	if !rt.SafePath(name) {
 		http.NotFound(w, r)
 		return

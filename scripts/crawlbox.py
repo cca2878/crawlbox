@@ -4,6 +4,9 @@
 填写下方 BASE_URL、TOKEN 后运行：
   python3 crawlbox.py sources
   python3 crawlbox.py revisions source-a
+  python3 crawlbox.py tags source-a
+  python3 crawlbox.py info source-a
+  python3 crawlbox.py changes source-a
   python3 crawlbox.py files source-a
   python3 crawlbox.py file source-a data.db -o data.db
   python3 crawlbox.py artifacts source-b
@@ -12,6 +15,12 @@
 
 列表和信息输出 JSON，可用 > 保存；revisions/files/artifacts 自动翻页。
 -r 默认 latest，支持 revision ID（不是上游版本 tag）。下载覆盖指定输出文件。
+sources 返回 {id,name} 数组；tags 返回 {tag,revision} 数组，tag 可重复。
+revisions/info 返回公开摘要（含 metadata），不是内部 revision.json：
+  id、source、parent、created_at、plugin{id,version}、tags、metadata。
+files/artifacts 返回 {path,size,sha256} 数组；changes 返回 {files,artifacts}。
+未设置的 tags、metadata 或 changes 数组可能为 null，JSON 输出保留原值。
+--range 仅接受一个字节区间：0-1023、1024- 或 -1024（最后 1024 字节）。
 """
 
 import argparse
@@ -21,6 +30,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import ssl
 import tempfile
@@ -105,6 +115,17 @@ class Client:
                 temporary.unlink(missing_ok=True)
 
 
+def single_range(value):
+    match = re.fullmatch(r"([0-9]*)-([0-9]*)", value)
+    if match:
+        start, end = match.groups()
+        if start and (not end or int(start) <= int(end)):
+            return value
+        if not start and end and int(end) > 0:
+            return value
+    raise argparse.ArgumentTypeError("必须是单个字节区间，例如 0-1023、1024- 或 -1024")
+
+
 def parser():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--base-url", default=BASE_URL)
@@ -119,7 +140,7 @@ def parser():
             sub.add_argument("-r", "--revision", default="latest", help="revision ID 或 latest（默认）")
         if name in ("file", "artifact"):
             sub.add_argument("path", help="列表中的完整逻辑路径")
-            sub.add_argument("--range", dest="byte_range", help="可选字节范围，例如 0-1023")
+            sub.add_argument("--range", dest="byte_range", type=single_range, help="单个字节区间：0-1023、1024- 或 -1024")
         if name in ("file", "artifact", "archive"):
             sub.add_argument("-o", "--output", required=True, help="本地保存路径")
     return p
