@@ -92,6 +92,16 @@ For a forgotten password, run the reset command as the service user and supply t
 
 The command reads until EOF. It preserves the username and only replaces the password hash. The no-argument reset default `/data/admin.yaml` is intended for the automatic container layout. Likewise, `serve-auto` expects a prepared config under `CRAWLBOX_DATA` (default `/data`) and runs the first-account wizard; it does not replace environment preparation. Normal standalone deployment uses `-config`.
 
+When a new version requires a different catalog format, the manager refuses to start and logs the command to run. Stop the service and convert the catalog as the service user, **passing the configured data directory**:
+
+```sh
+systemctl stop crawlbox
+sudo -u crawlbox /opt/crawlbox/manager migrate-catalog /srv/crawlbox/data
+systemctl start crawlbox
+```
+
+The command writes a backup beside the catalog before converting it; see [catalog format upgrades](nas.md#catalog-format-upgrades) for its behaviour and for returning to the previous version.
+
 ## Optional Kopia UI proxy
 
 The proxy is configured independently of `kopia_config` and does not carry collection or recovery operations:

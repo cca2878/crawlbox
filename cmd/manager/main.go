@@ -54,6 +54,18 @@ func run() error {
 		fmt.Println("Administrator password updated. Restart the manager to apply it.")
 		return nil
 	}
+	if len(os.Args) > 1 && os.Args[1] == "migrate-catalog" {
+		if len(os.Args) > 3 {
+			return fmt.Errorf("usage: %s", catalog.MigrateCommand)
+		}
+		data := os.Getenv("CRAWLBOX_DATA")
+		if len(os.Args) == 3 {
+			data = os.Args[2]
+		} else if data == "" {
+			data = "/data"
+		}
+		return migrateCatalog(context.Background(), data, os.Stdout)
+	}
 	if len(os.Args) > 1 && os.Args[1] == "serve-auto" {
 		data := os.Getenv("CRAWLBOX_DATA")
 		if data == "" {

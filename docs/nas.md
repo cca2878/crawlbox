@@ -67,6 +67,26 @@ Upgrade by changing `CRAWLBOX_VERSION` once for both images. When upgrading from
 
 Existing manually initialized deployments should retain their original Compose layout; `compose.manual.yaml` is provided for them. Automatic initialization is intended for new volumes, not in-place migration of existing manual paths.
 
+## Catalog format upgrades
+
+The management database (`/data/catalog.sqlite`) carries a format number. A manager only opens the format it was built for; any other stops it with a log entry naming the format found, the format required and the command below. The container then restarts and repeats the message until the catalog is converted. Nothing is converted automatically.
+
+To upgrade across a format change, convert the catalog once with the new image while the manager is stopped:
+
+```sh
+# .env: CRAWLBOX_VERSION=<new version>
+docker compose pull
+docker compose stop manager
+docker compose run --rm --no-deps manager migrate-catalog
+docker compose up -d
+```
+
+Without Compose, run the same image with the manager data mounted at `/data`, for example `docker run --rm -v /volume1/crawlbox/manager:/data ghcr.io/cca2878/crawlbox:<new version> migrate-catalog`. The command refuses to run while a manager holds the data directory. It writes a consistent copy to `/data/catalog.sqlite.format<N>-<UTC time>.bak` before any change, converts the catalog in a single transaction, compacts it and prints the sizes before and after. Run again, it reports that nothing is to be done. Compaction needs free space about the size of the converted catalog; if it fails, the conversion stands and the freed space is reused by later writes.
+
+Keep the backup until the new version has run successfully. To return to the previous version, stop the manager, replace `catalog.sqlite` with the backup and start the previous image. Run records, tokens and settings changed since the conversion are lost; revisions committed since then are imported again from Kopia snapshots at startup.
+
+Format 1 stores revision bodies compressed. Converting a catalog of 78 MB that held six large revisions took about two seconds and left 29 MB.
+
 ## Forgotten administrator password
 
 Use access to the NAS container terminal/SSH to reset the existing account. In Bash, read the new password without echoing it or putting it in command arguments:

@@ -39,20 +39,60 @@ func Open(path string) (*Store, error) {
 		return nil, e
 	}
 	db.SetMaxOpenConns(1)
-	s := &Store{db}
-	_, e = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
- CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY, identity TEXT NOT NULL, retired INTEGER NOT NULL DEFAULT 0);
- CREATE TABLE IF NOT EXISTS revisions(id TEXT PRIMARY KEY, source TEXT NOT NULL, parent TEXT NOT NULL, created TEXT NOT NULL, snapshot TEXT NOT NULL, body TEXT NOT NULL);
- CREATE INDEX IF NOT EXISTS revisions_source ON revisions(source,created);
- CREATE TABLE IF NOT EXISTS heads(source TEXT PRIMARY KEY, revision TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, body TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
- CREATE TABLE IF NOT EXISTS tokens(id TEXT PRIMARY KEY, digest BLOB NOT NULL, body TEXT NOT NULL);`)
+	if _, e = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;`); e != nil {
+		db.Close()
+		return nil, e
+	}
+	version, tables, e := format(db)
+	if e == nil && version == 0 && tables == 0 {
+		e = create(db, path)
+	} else if e == nil && version != SchemaVersion {
+		e = &FormatError{Path: path, Found: version}
+	}
 	if e != nil {
 		db.Close()
 		return nil, e
 	}
-	return s, nil
+	return &Store{db}, nil
+}
+
+type querier interface {
+	QueryRow(string, ...any) *sql.Row
+}
+
+// format reports the stored format version and how many tables exist, which
+// distinguishes a new database from one written before formats were numbered.
+func format(db querier) (version, tables int, err error) {
+	if err = db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return
+	}
+	err = db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table'").Scan(&tables)
+	return
+}
+
+// create writes the current schema into an empty database. It holds the write
+// lock while checking, so a process opening the same new catalog concurrently
+// waits and then finds it created.
+func create(db *sql.DB, path string) error {
+	tx, e := db.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelSerializable})
+	if e != nil {
+		return e
+	}
+	defer tx.Rollback()
+	version, tables, e := format(tx)
+	if e != nil || version == SchemaVersion {
+		return e
+	}
+	if version != 0 || tables != 0 {
+		return &FormatError{Path: path, Found: version}
+	}
+	if _, e = tx.Exec(schema); e != nil {
+		return e
+	}
+	if _, e = tx.Exec(fmt.Sprintf("PRAGMA user_version=%d", SchemaVersion)); e != nil {
+		return e
+	}
+	return tx.Commit()
 }
 func (s *Store) Close() error { return s.DB.Close() }
 
@@ -137,11 +177,11 @@ func (s *Store) Commit(ctx context.Context, r model.Revision) error {
 			return err
 		}
 	}
-	b, e := json.Marshal(r)
+	b, e := encodeRevision(r)
 	if e != nil {
 		return e
 	}
-	_, e = tx.ExecContext(ctx, "INSERT INTO revisions VALUES(?,?,?,?,?,?)", r.ID, r.Source, r.Parent, r.CreatedAt.Format(time.RFC3339Nano), r.Snapshot, string(b))
+	_, e = tx.ExecContext(ctx, "INSERT INTO revisions(id,source,parent,created,snapshot,run,body) VALUES(?,?,?,?,?,?,?)", r.ID, r.Source, r.Parent, r.CreatedAt.Format(time.RFC3339Nano), r.Snapshot, r.Run, b)
 	if e != nil {
 		return e
 	}
@@ -152,7 +192,7 @@ func (s *Store) Commit(ctx context.Context, r model.Revision) error {
 	return tx.Commit()
 }
 func (s *Store) Revision(ctx context.Context, source, id string) (model.Revision, error) {
-	var b string
+	var b []byte
 	var r model.Revision
 	var e error
 	if id == "latest" {
@@ -163,8 +203,7 @@ func (s *Store) Revision(ctx context.Context, source, id string) (model.Revision
 	if e != nil {
 		return r, e
 	}
-	e = json.Unmarshal([]byte(b), &r)
-	return r, e
+	return decodeRevision(b)
 }
 
 // RevisionsPage returns one page of a source's revisions, newest first, with
@@ -182,12 +221,12 @@ func (s *Store) RevisionsPage(ctx context.Context, source string, limit, offset 
 	defer rows.Close()
 	out := []model.Revision{}
 	for rows.Next() {
-		var b string
-		var r model.Revision
+		var b []byte
 		if e = rows.Scan(&b); e != nil {
 			return nil, 0, e
 		}
-		if e = json.Unmarshal([]byte(b), &r); e != nil {
+		r, e := decodeRevision(b)
+		if e != nil {
 			return nil, 0, e
 		}
 		out = append(out, r)
@@ -202,12 +241,12 @@ func (s *Store) Revisions(ctx context.Context, source string) ([]model.Revision,
 	defer rows.Close()
 	out := []model.Revision{}
 	for rows.Next() {
-		var b string
-		var r model.Revision
+		var b []byte
 		if e = rows.Scan(&b); e != nil {
 			return nil, e
 		}
-		if e = json.Unmarshal([]byte(b), &r); e != nil {
+		r, e := decodeRevision(b)
+		if e != nil {
 			return nil, e
 		}
 		out = append(out, r)
@@ -266,9 +305,9 @@ func (s *Store) InterruptRuns(ctx context.Context) error {
 	}
 	defer tx.Rollback()
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	// The subquery is uncorrelated, so each revision body is parsed once rather
-	// than once per run: bodies list every file and runs accumulate without bound.
-	_, e = tx.ExecContext(ctx, `UPDATE runs SET body=json_set(body,'$.status','succeeded','$.error','','$.finished',coalesce(json_extract(body,'$.finished'),?)) WHERE json_extract(body,'$.status') != 'succeeded' AND (id, json_extract(body,'$.source')) IN (SELECT json_extract(revisions.body,'$.run'), revisions.source FROM revisions)`, now)
+	// The subquery is uncorrelated and reads the run column, so no revision body
+	// is parsed: bodies list every file and runs accumulate without bound.
+	_, e = tx.ExecContext(ctx, `UPDATE runs SET body=json_set(body,'$.status','succeeded','$.error','','$.finished',coalesce(json_extract(body,'$.finished'),?)) WHERE json_extract(body,'$.status') != 'succeeded' AND (id, json_extract(body,'$.source')) IN (SELECT run, source FROM revisions)`, now)
 	if e != nil {
 		return e
 	}
