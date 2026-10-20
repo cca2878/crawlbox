@@ -14,7 +14,7 @@ The manager receives only a worker credential and certificate fingerprint throug
 
 ## Persistent volumes
 
-- `manager-data`: `/data/config.yaml`, `/data/admin.yaml`, catalog, current files, staging, caches and client connection. Administrator credentials are bcrypt hashes. Source configuration is generated with `sources: []`.
+- `manager-data`: `/data/config.yaml`, `/data/admin.yaml`, catalog, current files, staging, caches (including compiled plugins) and client connection. Administrator credentials are bcrypt hashes. Source configuration is generated with `sources: []`.
 - `kopia-data`: encrypted repository, `secrets.json`, server connection, certificate/key and cache. Back up the whole volume; the encryption password is in secrets.json.
 - `bootstrap`: generated worker credential and certificate fingerprint, read-only in the manager. The Kopia entrypoint can recreate it.
 - `extensions`: installed extension packages, read-only in the manager.

@@ -57,8 +57,14 @@ func New(ctx context.Context, c config.Config, store *catalog.Store, backend kop
 			return nil, e
 		}
 	}
+	if e := rt.SetCacheDir(filepath.Join(c.DataDir, "plugin-cache")); e != nil {
+		cancel()
+		return nil, e
+	}
 	identities := map[string]string{}
+	digests := make([]string, 0, len(c.Sources))
 	for _, s := range c.Sources {
+		digests = append(digests, s.SHA256)
 		d, b, e := rt.Load(ctx, s)
 		if e != nil {
 			cancel()
@@ -67,6 +73,10 @@ func New(ctx context.Context, c config.Config, store *catalog.Store, backend kop
 		a.Sources[s.ID] = Loaded{s, d, b}
 		slog.Info("source loaded", "source", s.ID, "plugin", d.ID)
 		identities[s.ID] = d.ID
+	}
+	// Every configured plugin has loaded, so a compilation for any other is unused.
+	if e := rt.PruneCache(digests); e != nil {
+		slog.Warn("plugin compilation cache cleanup failed", "error", e)
 	}
 	if e := a.Recover(ctx); e != nil {
 		cancel()

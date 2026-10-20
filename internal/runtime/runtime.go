@@ -16,12 +16,15 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"github.com/tetratelabs/wazero"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	goruntime "runtime"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -466,9 +469,164 @@ func (h *Host) Call(ctx context.Context, q wire.Request) (wire.Response, error) 
 	return r, errors.New("unknown operation")
 }
 
-var compilationCache = wazero.NewCompilationCache()
+// caches holds one compilation cache per plugin digest. Without a directory
+// they live in memory; with one, compiled code persists under <dir>/<sha256>
+// so a restart does not compile again. wazero keys entries by the module bytes,
+// its own version and the CPU features, so a changed plugin always compiles.
+var caches = struct {
+	sync.Mutex
+	dir string
+	m   map[string]wazero.CompilationCache
+}{m: map[string]wazero.CompilationCache{}}
 
-func CloseCache(ctx context.Context) error { return compilationCache.Close(ctx) }
+// SetCacheDir persists compiled plugins under dir. It applies to plugins
+// compiled afterwards.
+func SetCacheDir(dir string) error {
+	if e := os.MkdirAll(dir, 0700); e != nil {
+		return e
+	}
+	caches.Lock()
+	defer caches.Unlock()
+	if dir != caches.dir {
+		for k, c := range caches.m {
+			_ = c.Close(context.Background())
+			delete(caches.m, k)
+		}
+	}
+	caches.dir = dir
+	return nil
+}
+
+// PruneCache removes persisted compilations of plugins outside keep.
+func PruneCache(keep []string) error {
+	caches.Lock()
+	defer caches.Unlock()
+	if caches.dir == "" {
+		return nil
+	}
+	wanted := map[string]bool{}
+	for _, k := range keep {
+		wanted[strings.ToLower(k)] = true
+	}
+	entries, e := os.ReadDir(caches.dir)
+	if e != nil {
+		return e
+	}
+	for _, entry := range entries {
+		if wanted[entry.Name()] || !isDigest(entry.Name()) {
+			continue
+		}
+		if c, ok := caches.m[entry.Name()]; ok {
+			_ = c.Close(context.Background())
+			delete(caches.m, entry.Name())
+		}
+		if e = os.RemoveAll(filepath.Join(caches.dir, entry.Name())); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
+func CloseCache(ctx context.Context) error {
+	caches.Lock()
+	defer caches.Unlock()
+	var err error
+	for k, c := range caches.m {
+		err = errors.Join(err, c.Close(ctx))
+		delete(caches.m, k)
+	}
+	return err
+}
+
+// wazeroCacheDir is the subdirectory wazero writes compilations into: its
+// version as required by this build, then the platform.
+func wazeroCacheDir() string {
+	v := ""
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, dep := range info.Deps {
+			if strings.Contains(dep.Path, "github.com/tetratelabs/wazero") {
+				v = dep.Version
+			}
+		}
+	}
+	if v == "" || v == "(devel)" {
+		v = "dev"
+	}
+	return "wazero-" + v + "-" + goruntime.GOARCH + "-" + goruntime.GOOS
+}
+
+func isDigest(s string) bool {
+	b, e := hex.DecodeString(s)
+	return e == nil && len(b) == sha256.Size && strings.ToLower(s) == s
+}
+
+// compilationCache returns the cache for a plugin digest. reset discards what
+// was persisted for it first.
+func compilationCache(digest string, reset bool) (wazero.CompilationCache, bool, error) {
+	caches.Lock()
+	defer caches.Unlock()
+	c, ok := caches.m[digest]
+	if ok && !reset {
+		return c, true, nil
+	}
+	if ok {
+		_ = c.Close(context.Background())
+		delete(caches.m, digest)
+	}
+	if caches.dir == "" {
+		c = wazero.NewCompilationCache()
+		caches.m[digest] = c
+		return c, false, nil
+	}
+	dir := filepath.Join(caches.dir, digest)
+	if reset {
+		if e := os.RemoveAll(dir); e != nil {
+			return nil, false, e
+		}
+	}
+	// wazero writes into a subdirectory named for its version; one left by
+	// another version is never read again.
+	current := wazeroCacheDir()
+	warm := false
+	if entries, e := os.ReadDir(dir); e == nil {
+		for _, entry := range entries {
+			if entry.Name() != current {
+				if e = os.RemoveAll(filepath.Join(dir, entry.Name())); e != nil {
+					return nil, false, e
+				}
+			} else if files, e := os.ReadDir(filepath.Join(dir, current)); e == nil && len(files) > 0 {
+				warm = true
+			}
+		}
+	}
+	c, e := wazero.NewCompilationCacheWithDir(dir)
+	if e != nil {
+		return nil, false, e
+	}
+	caches.m[digest] = c
+	return c, warm, nil
+}
+
+// instantiate builds a plugin, compiling it unless a cached compilation exists.
+// An unreadable persisted compilation is discarded and the plugin compiled
+// again, since a damaged cache entry would otherwise fail every load.
+func instantiate(ctx context.Context, wasm []byte, build func(wazero.CompilationCache) (*extism.Plugin, error)) (*extism.Plugin, error) {
+	digest := Sum(wasm)
+	c, _, e := compilationCache(digest, false)
+	if e != nil {
+		return nil, e
+	}
+	p, e := build(c)
+	if e == nil || !strings.Contains(e.Error(), "compilationcache:") || ctx.Err() != nil {
+		return p, e
+	}
+	slog.Warn("discarding unreadable plugin compilation cache", "plugin_sha256", digest, "error", e)
+	if c, _, e = compilationCache(digest, true); e != nil {
+		return nil, e
+	}
+	return build(c)
+}
+
 func invoke(ctx context.Context, s config.Source, wasm []byte, name string, input []byte, h *Host) ([]byte, error) {
 	fn := extism.NewHostFunctionWithStack("call", func(ctx context.Context, p *extism.CurrentPlugin, stack []uint64) {
 		var r wire.Response
@@ -497,7 +655,9 @@ func invoke(ctx context.Context, s config.Source, wasm []byte, name string, inpu
 		}
 		stack[0] = ptr
 	}, []extism.ValueType{extism.ValueTypePTR}, []extism.ValueType{extism.ValueTypePTR})
-	p, e := extism.NewPlugin(ctx, extism.Manifest{Wasm: []extism.Wasm{extism.WasmData{Data: wasm}}, Memory: &extism.ManifestMemory{MaxPages: s.MemoryMB * 16, MaxHttpResponseBytes: 1, MaxVarBytes: int64(s.StateBytes)}, Timeout: uint64(s.Timeout.Milliseconds())}, extism.PluginConfig{EnableWasi: true, RuntimeConfig: wazero.NewRuntimeConfig().WithCloseOnContextDone(true).WithCompilationCache(compilationCache)}, []extism.HostFunction{fn})
+	p, e := instantiate(ctx, wasm, func(cache wazero.CompilationCache) (*extism.Plugin, error) {
+		return extism.NewPlugin(ctx, extism.Manifest{Wasm: []extism.Wasm{extism.WasmData{Data: wasm}}, Memory: &extism.ManifestMemory{MaxPages: s.MemoryMB * 16, MaxHttpResponseBytes: 1, MaxVarBytes: int64(s.StateBytes)}, Timeout: uint64(s.Timeout.Milliseconds())}, extism.PluginConfig{EnableWasi: true, RuntimeConfig: wazero.NewRuntimeConfig().WithCloseOnContextDone(true).WithCompilationCache(cache)}, []extism.HostFunction{fn})
+	})
 	if e != nil {
 		return nil, e
 	}
@@ -520,12 +680,24 @@ func Load(ctx context.Context, s config.Source) (wire.Descriptor, []byte, error)
 	if e != nil {
 		return d, nil, e
 	}
-	if !strings.EqualFold(Sum(b), s.SHA256) {
+	digest := Sum(b)
+	if !strings.EqualFold(digest, s.SHA256) {
 		return d, nil, errors.New("plugin digest mismatch")
 	}
+	_, warm, e := compilationCache(digest, false)
+	if e != nil {
+		return d, nil, e
+	}
+	if !warm {
+		slog.Info("compiling plugin", "source", s.ID, "plugin_sha256", digest)
+	}
+	start := time.Now()
 	out, e := invoke(ctx, s, b, "describe", nil, nil)
 	if e != nil {
 		return d, nil, e
+	}
+	if !warm {
+		slog.Info("plugin compiled", "source", s.ID, "elapsed", time.Since(start).Round(time.Millisecond))
 	}
 	if e = json.Unmarshal(out, &d); e != nil {
 		return d, nil, e
