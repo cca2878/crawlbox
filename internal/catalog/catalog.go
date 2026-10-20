@@ -266,7 +266,9 @@ func (s *Store) InterruptRuns(ctx context.Context) error {
 	}
 	defer tx.Rollback()
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, e = tx.ExecContext(ctx, `UPDATE runs SET body=json_set(body,'$.status','succeeded','$.error','','$.finished',coalesce(json_extract(body,'$.finished'),?)) WHERE json_extract(body,'$.status') != 'succeeded' AND EXISTS (SELECT 1 FROM revisions WHERE json_extract(revisions.body,'$.run')=runs.id AND revisions.source=json_extract(runs.body,'$.source'))`, now)
+	// The subquery is uncorrelated, so each revision body is parsed once rather
+	// than once per run: bodies list every file and runs accumulate without bound.
+	_, e = tx.ExecContext(ctx, `UPDATE runs SET body=json_set(body,'$.status','succeeded','$.error','','$.finished',coalesce(json_extract(body,'$.finished'),?)) WHERE json_extract(body,'$.status') != 'succeeded' AND (id, json_extract(body,'$.source')) IN (SELECT json_extract(revisions.body,'$.run'), revisions.source FROM revisions)`, now)
 	if e != nil {
 		return e
 	}

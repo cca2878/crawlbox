@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/cca2878/crawlbox/internal/model"
+	"github.com/cca2878/crawlbox/internal/wire"
 	"os"
 	"path/filepath"
 	"strings"
@@ -155,4 +156,102 @@ func ids(list []model.Revision) []string {
 		out = append(out, r.ID)
 	}
 	return out
+}
+
+// TestInterruptRuns covers startup reconciliation: a run whose revision was
+// committed is succeeded whatever status it was left in, an unfinished run
+// without one is interrupted, and a revision only matches a run of its source.
+func TestInterruptRuns(t *testing.T) {
+	s, e := Open(filepath.Join(t.TempDir(), "db"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	if e = s.Register(ctx, map[string]string{"one": "fixture", "two": "fixture"}); e != nil {
+		t.Fatal(e)
+	}
+	for _, r := range []model.Revision{
+		{ID: "r1", Run: "committed", Source: "one", Snapshot: "s1"},
+		{ID: "r2", Run: "failed-committed", Source: "one", Parent: "r1", Snapshot: "s2"},
+		{ID: "r3", Run: "other-source", Source: "two", Snapshot: "s3"},
+	} {
+		r.CreatedAt, r.State, r.Metadata = time.Now().UTC(), json.RawMessage("null"), json.RawMessage("null")
+		if e = s.Commit(ctx, r); e != nil {
+			t.Fatal(e)
+		}
+	}
+	runs := map[string]string{"committed": "snapshotting", "failed-committed": "failed", "other-source": "running", "busy": "running", "unchanged": "no_change", "failed": "failed"}
+	for id, status := range runs {
+		if e = s.SaveRun(ctx, model.Run{ID: id, Source: "one", Status: status, Error: "x", Started: time.Now().UTC()}); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if e = s.InterruptRuns(ctx); e != nil {
+		t.Fatal(e)
+	}
+	want := map[string]string{"committed": "succeeded", "failed-committed": "succeeded", "other-source": "interrupted", "busy": "interrupted", "unchanged": "no_change", "failed": "failed"}
+	for id, status := range want {
+		var b string
+		if e = s.DB.QueryRow("SELECT body FROM runs WHERE id=?", id).Scan(&b); e != nil {
+			t.Fatal(e)
+		}
+		var r model.Run
+		if e = json.Unmarshal([]byte(b), &r); e != nil {
+			t.Fatal(e)
+		}
+		touched := status != runs[id]
+		if r.Status != status || touched != (r.Finished != nil) || (status == "succeeded") != (r.Error == "") {
+			t.Errorf("%s: %+v, want status %s", id, r, status)
+		}
+	}
+}
+
+// TestInterruptRunsScalesWithHistory pins that reconciliation reads each
+// revision once. Runs accumulate with every scheduled collection and revision
+// bodies list every file, so parsing the revisions per run stalls startup.
+func TestInterruptRunsScalesWithHistory(t *testing.T) {
+	s, e := Open(filepath.Join(t.TempDir(), "db"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	if e = s.Register(ctx, map[string]string{"one": "fixture"}); e != nil {
+		t.Fatal(e)
+	}
+	files := make([]wire.Entry, 5000)
+	for i := range files {
+		files[i] = wire.Entry{Path: fmt.Sprintf("a/resource_%06d.unity3d", i), Size: int64(i), SHA256: strings.Repeat("0", 64)}
+	}
+	parent := ""
+	// More revisions than SQLite keeps parsed JSON values for.
+	for i := range 8 {
+		r := model.Revision{ID: fmt.Sprintf("r%d", i), Run: fmt.Sprintf("run%d", i), Source: "one", Parent: parent, Snapshot: fmt.Sprintf("s%d", i),
+			CreatedAt: time.Now().UTC(), State: json.RawMessage("null"), Metadata: json.RawMessage("null"), Files: files}
+		if e = s.Commit(ctx, r); e != nil {
+			t.Fatal(e)
+		}
+		parent = r.ID
+	}
+	tx, e := s.DB.Begin()
+	if e != nil {
+		t.Fatal(e)
+	}
+	for i := range 2000 {
+		b, _ := json.Marshal(model.Run{ID: fmt.Sprintf("idle%d", i), Source: "one", Status: "no_change", Started: time.Now().UTC()})
+		if _, e = tx.Exec("INSERT INTO runs VALUES(?,?)", fmt.Sprintf("idle%d", i), string(b)); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if e = tx.Commit(); e != nil {
+		t.Fatal(e)
+	}
+	start := time.Now()
+	if e = s.InterruptRuns(ctx); e != nil {
+		t.Fatal(e)
+	}
+	if d := time.Since(start); d > 10*time.Second {
+		t.Fatalf("reconciliation took %v", d)
+	}
 }
