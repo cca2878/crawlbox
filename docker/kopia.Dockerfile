@@ -1,4 +1,4 @@
-FROM golang:1.26.10-bookworm AS build
+FROM golang:1.26.12-bookworm AS build
 ENV CGO_ENABLED=0
 RUN GOBIN=/out go install github.com/kopia/kopia@v0.23.1
 
