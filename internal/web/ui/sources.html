@@ -1,0 +1,40 @@
+{{define "sources"}}
+<h2>数据源</h2>
+<p class="lead">{{len .Sources}} 个数据源。配置与调度由部署文件管理。</p>
+<div class="table-scroll">
+<table>
+<thead>
+<tr>
+<th>数据源</th>
+<th>最近状态</th>
+<th>当前版本</th>
+<th>下次运行（UTC）</th>
+<th>操作</th>
+</tr>
+</thead>
+<tbody>{{range .Sources}}
+<tr>
+<td><strong>{{.ID}}</strong></td>
+<td>{{if .Status}}<span class="badge badge-{{statusClass .Status}}">{{.Status}}</span>{{else}}<span class="muted">暂无近期记录</span>{{end}}</td>
+<td>{{if .Revision}}<a href="/ui/?page=revisions"><code>{{.Revision}}</code></a>{{else}}<span class="muted">尚未发布</span>{{end}}</td>
+<td>{{.Next}}</td>
+<td>
+<form method="post" action="/ui/sources/{{.ID}}/trigger"><button class="btn-primary">立即运行</button></form>
+</td>
+</tr>
+{{else}}
+<tr>
+<td colspan="5" class="muted">尚未配置数据源。</td>
+</tr>
+{{end}}</tbody>
+</table>
+</div>
+<h3>运行概况</h3>
+{{range .Sources}}{{if or .Progress .Error}}
+<details {{if .Active}}open{{end}}>
+<summary>{{.ID}} · <span class="badge badge-{{statusClass .Status}}">{{.Status}}</span></summary>
+{{if .Progress}}<p>{{.Progress}}</p>{{end}}{{if .Error}}<p class="error-text">{{.Error}}</p>{{end}}
+</details>
+{{end}}{{end}}
+<p><a href="/ui/?page=runs">查看运行记录与错误详情</a></p>
+{{end}}

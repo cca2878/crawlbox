@@ -1,0 +1,13 @@
+{{define "settings"}}
+<h2>服务设置</h2>
+<section class="card">
+<h3>Kopia Web UI 反代</h3>
+{{if .KopiaUIProxy}}
+<p>当前状态：{{if .KopiaUIProxy.Enabled}}<span class="badge badge-ok">启用</span>{{else}}<span class="badge badge-muted">关闭</span>{{end}}</p>
+<p class="muted">启用后通过部署配置的独立端口访问 Kopia Web UI，使用 Kopia 自身的账号登录。</p>
+<form method="post" action="/ui/kopia-ui-proxy">{{if .KopiaUIProxy.Enabled}}<button name="enabled" value="false" class="btn-danger">关闭反代</button>{{else}}<button name="enabled" value="true" class="btn-primary">启用反代</button>{{end}}</form>
+{{else}}
+<p class="muted">此部署未配置 Kopia Web UI 反代。</p>
+{{end}}
+</section>
+{{end}}

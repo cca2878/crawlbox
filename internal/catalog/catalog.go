@@ -12,18 +12,20 @@ import (
 	"fmt"
 	"github.com/cca2878/crawlbox/internal/model"
 	_ "github.com/ncruces/go-sqlite3/driver"
+	"slices"
 	"strings"
 	"time"
 )
 
 type Store struct{ DB *sql.DB }
 type Token struct {
-	ID      string     `json:"id"`
-	Name    string     `json:"name"`
-	Sources []string   `json:"sources"`
-	Created time.Time  `json:"created"`
-	Expires *time.Time `json:"expires,omitempty"`
-	Revoked bool       `json:"revoked"`
+	ID       string     `json:"id"`
+	Name     string     `json:"name"`
+	Sources  []string   `json:"sources"`
+	Created  time.Time  `json:"created"`
+	Expires  *time.Time `json:"expires,omitempty"`
+	Disabled bool       `json:"disabled"`
+	Revoked  bool       `json:"revoked"`
 }
 
 func ID() string {
@@ -48,6 +50,11 @@ func Open(path string) (*Store, error) {
 		e = create(db, path)
 	} else if e == nil && version != SchemaVersion {
 		e = &FormatError{Path: path, Found: version}
+	}
+	if e == nil {
+		// Progressively normalize legacy token records that predate the
+		// disabled field so every row converges to the canonical JSON shape.
+		_, e = db.Exec(`UPDATE tokens SET body=json_set(body,'$.disabled',json('false')) WHERE json_type(body,'$.disabled') IS NULL`)
 	}
 	if e != nil {
 		db.Close()
@@ -330,7 +337,18 @@ func (s *Store) InterruptRuns(ctx context.Context) error {
 	}
 	return tx.Commit()
 }
+
+// ErrTokenInactive reports an attempt to modify a revoked or expired token.
+var ErrTokenInactive = errors.New("token is revoked or expired")
+
+func normalizeSources(sources []string) []string {
+	out := append([]string(nil), sources...)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 func (s *Store) CreateToken(ctx context.Context, name string, sources []string, expires *time.Time) (Token, string, error) {
+	sources = normalizeSources(sources)
 	t := Token{ID: ID(), Name: strings.TrimSpace(name), Sources: sources, Created: time.Now().UTC(), Expires: expires}
 	if t.Name == "" || len(t.Name) > 100 || len(sources) == 0 {
 		return t, "", errors.New("name and sources required")
@@ -376,7 +394,7 @@ func (s *Store) Authenticate(ctx context.Context, value string) (Token, error) {
 	if e = json.Unmarshal([]byte(b), &t); e != nil {
 		return t, e
 	}
-	if t.Revoked || (t.Expires != nil && !time.Now().Before(*t.Expires)) {
+	if t.Revoked || t.Disabled || (t.Expires != nil && !time.Now().Before(*t.Expires)) {
 		return t, errors.New("unauthorized")
 	}
 	return t, nil
@@ -402,8 +420,13 @@ func (s *Store) Tokens(ctx context.Context) ([]Token, error) {
 	return out, rows.Err()
 }
 func (s *Store) Revoke(ctx context.Context, id string) error {
+	tx, e := s.DB.BeginTx(ctx, nil)
+	if e != nil {
+		return e
+	}
+	defer tx.Rollback()
 	var b string
-	if e := s.DB.QueryRowContext(ctx, "SELECT body FROM tokens WHERE id=?", id).Scan(&b); e != nil {
+	if e := tx.QueryRowContext(ctx, "SELECT body FROM tokens WHERE id=?", id).Scan(&b); e != nil {
 		return e
 	}
 	var t Token
@@ -412,8 +435,82 @@ func (s *Store) Revoke(ctx context.Context, id string) error {
 	}
 	t.Revoked = true
 	bts, _ := json.Marshal(t)
-	_, e := s.DB.ExecContext(ctx, "UPDATE tokens SET body=? WHERE id=?", string(bts), id)
-	return e
+	if _, e := tx.ExecContext(ctx, "UPDATE tokens SET body=? WHERE id=?", string(bts), id); e != nil {
+		return e
+	}
+	return tx.Commit()
+}
+
+// UpdateTokenSources updates the authorized source set of an active token in
+// place without changing its secret digest. Newly added sources must be active
+// (retired=0); previously authorized retired sources may be kept or removed.
+func (s *Store) UpdateTokenSources(ctx context.Context, id string, sources []string) error {
+	sources = normalizeSources(sources)
+	if len(sources) == 0 {
+		return errors.New("sources required")
+	}
+	tx, e := s.DB.BeginTx(ctx, nil)
+	if e != nil {
+		return e
+	}
+	defer tx.Rollback()
+	var b string
+	if e := tx.QueryRowContext(ctx, "SELECT body FROM tokens WHERE id=?", id).Scan(&b); e != nil {
+		return e
+	}
+	var t Token
+	if e := json.Unmarshal([]byte(b), &t); e != nil {
+		return e
+	}
+	if t.Revoked || (t.Expires != nil && !time.Now().Before(*t.Expires)) {
+		return ErrTokenInactive
+	}
+	for _, src := range sources {
+		if slices.Contains(t.Sources, src) {
+			continue
+		}
+		var n int
+		if e := tx.QueryRowContext(ctx, "SELECT count(*) FROM sources WHERE id=? AND retired=0", src).Scan(&n); e != nil {
+			return e
+		}
+		if n == 0 {
+			return errors.New("unknown source")
+		}
+	}
+	t.Sources = sources
+	bts, _ := json.Marshal(t)
+	if _, e := tx.ExecContext(ctx, "UPDATE tokens SET body=? WHERE id=?", string(bts), id); e != nil {
+		return e
+	}
+	return tx.Commit()
+}
+
+// SetTokenDisabled pauses or resumes an active token without changing its
+// secret digest or authorized sources. Revoked and expired tokens cannot be
+// modified.
+func (s *Store) SetTokenDisabled(ctx context.Context, id string, disabled bool) error {
+	tx, e := s.DB.BeginTx(ctx, nil)
+	if e != nil {
+		return e
+	}
+	defer tx.Rollback()
+	var b string
+	if e := tx.QueryRowContext(ctx, "SELECT body FROM tokens WHERE id=?", id).Scan(&b); e != nil {
+		return e
+	}
+	var t Token
+	if e := json.Unmarshal([]byte(b), &t); e != nil {
+		return e
+	}
+	if t.Revoked || (t.Expires != nil && !time.Now().Before(*t.Expires)) {
+		return ErrTokenInactive
+	}
+	t.Disabled = disabled
+	bts, _ := json.Marshal(t)
+	if _, e := tx.ExecContext(ctx, "UPDATE tokens SET body=? WHERE id=?", string(bts), id); e != nil {
+		return e
+	}
+	return tx.Commit()
 }
 
 // BoolSetting reads management settings; they are not part of business snapshots.

@@ -1,6 +1,6 @@
 # Public API v1
 
-Every endpoint requires a Bearer token in the Authorization header. Missing, invalid, expired and revoked tokens return 401; resources outside the authorized source set return 404. UI credentials and query-string tokens are not accepted. Responses use private/no-store client caching. Server-side byte caches never bypass authorization.
+Every endpoint requires a Bearer token in the Authorization header. Missing, invalid, expired, disabled and revoked tokens return 401; resources outside the authorized source set return 404. UI credentials and query-string tokens are not accepted. Responses use private/no-store client caching. Server-side byte caches never bypass authorization.
 
 | GET path under /api/v1 | Result |
 | --- | --- |

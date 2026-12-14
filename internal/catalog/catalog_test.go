@@ -2,12 +2,15 @@ package catalog
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/cca2878/crawlbox/internal/model"
 	"github.com/cca2878/crawlbox/internal/wire"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -56,6 +59,150 @@ func TestTokenLifecycleAndRetirement(t *testing.T) {
 		t.Fatal("retired source reintroduced")
 	}
 	_ = os.Chmod(p, 0600)
+}
+
+func TestUpdateTokenSources(t *testing.T) {
+	s, e := Open(filepath.Join(t.TempDir(), "catalog.db"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	if e = s.Register(ctx, map[string]string{"alpha": "fixture", "beta": "fixture", "gamma": "fixture"}); e != nil {
+		t.Fatal(e)
+	}
+	tok, secret, e := s.CreateToken(ctx, "reader", []string{"alpha"}, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	// Add a new active source with duplicates; original secret remains valid.
+	if e = s.UpdateTokenSources(ctx, tok.ID, []string{"beta", "alpha", "beta"}); e != nil {
+		t.Fatal(e)
+	}
+	got, e := s.Authenticate(ctx, secret)
+	if e != nil || !slices.Equal(got.Sources, []string{"alpha", "beta"}) {
+		t.Fatalf("updated auth %+v %v", got, e)
+	}
+	// Empty or unknown sources are rejected.
+	if e = s.UpdateTokenSources(ctx, tok.ID, nil); e == nil {
+		t.Fatal("empty sources accepted")
+	}
+	if e = s.UpdateTokenSources(ctx, tok.ID, []string{"missing"}); e == nil {
+		t.Fatal("unknown source accepted")
+	}
+	if e = s.UpdateTokenSources(ctx, "missing-token", []string{"alpha"}); !errors.Is(e, sql.ErrNoRows) {
+		t.Fatalf("missing token error %v", e)
+	}
+	// Retire beta: existing token may keep beta while adding gamma, or drop beta,
+	// but another token cannot newly add retired beta.
+	if e = s.Register(ctx, map[string]string{"alpha": "fixture", "gamma": "fixture"}); e != nil {
+		t.Fatal(e)
+	}
+	if e = s.UpdateTokenSources(ctx, tok.ID, []string{"beta", "gamma"}); e != nil {
+		t.Fatalf("keep retired source while adding active: %v", e)
+	}
+	got, e = s.Authenticate(ctx, secret)
+	if e != nil || !slices.Equal(got.Sources, []string{"beta", "gamma"}) {
+		t.Fatalf("kept retired auth %+v %v", got, e)
+	}
+	other, _, e := s.CreateToken(ctx, "other", []string{"alpha"}, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = s.UpdateTokenSources(ctx, other.ID, []string{"alpha", "beta"}); e == nil {
+		t.Fatal("newly added retired source accepted")
+	}
+	// Revoked and expired tokens cannot be modified.
+	if e = s.Revoke(ctx, tok.ID); e != nil {
+		t.Fatal(e)
+	}
+	if e = s.UpdateTokenSources(ctx, tok.ID, []string{"alpha"}); !errors.Is(e, ErrTokenInactive) {
+		t.Fatalf("revoked update %v", e)
+	}
+	past := time.Now().Add(-time.Minute)
+	other.Expires = &past
+	b, _ := json.Marshal(other)
+	if _, e = s.DB.Exec("UPDATE tokens SET body=? WHERE id=?", string(b), other.ID); e != nil {
+		t.Fatal(e)
+	}
+	if e = s.UpdateTokenSources(ctx, other.ID, []string{"gamma"}); !errors.Is(e, ErrTokenInactive) {
+		t.Fatalf("expired update %v", e)
+	}
+}
+
+func TestTokenDisableAndLegacyBackfill(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "catalog.db")
+	s, e := Open(p)
+	if e != nil {
+		t.Fatal(e)
+	}
+	ctx := context.Background()
+	if e = s.Register(ctx, map[string]string{"alpha": "fixture", "beta": "fixture"}); e != nil {
+		t.Fatal(e)
+	}
+	tok, secret, e := s.CreateToken(ctx, "reader", []string{"alpha"}, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	// Simulate a legacy row written before the disabled field existed.
+	if _, e = s.DB.Exec(`UPDATE tokens SET body=json_remove(body,'$.disabled') WHERE id=?`, tok.ID); e != nil {
+		t.Fatal(e)
+	}
+	var beforeType sql.NullString
+	if e = s.DB.QueryRow(`SELECT json_type(body,'$.disabled') FROM tokens WHERE id=?`, tok.ID).Scan(&beforeType); e != nil || beforeType.Valid {
+		t.Fatalf("legacy setup %+v %v", beforeType, e)
+	}
+	if e = s.Close(); e != nil {
+		t.Fatal(e)
+	}
+
+	// Reopening backfills $.disabled as JSON false without breaking auth.
+	s, e = Open(p)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	var afterType string
+	var afterVal bool
+	if e = s.DB.QueryRow(`SELECT json_type(body,'$.disabled'), json_extract(body,'$.disabled') FROM tokens WHERE id=?`, tok.ID).Scan(&afterType, &afterVal); e != nil {
+		t.Fatal(e)
+	}
+	if afterType != "false" || afterVal {
+		t.Fatalf("backfilled disabled %q %v", afterType, afterVal)
+	}
+	if _, e = s.Authenticate(ctx, secret); e != nil {
+		t.Fatalf("auth after backfill %v", e)
+	}
+
+	// Disable blocks auth while preserving and still allowing scope edits.
+	if e = s.SetTokenDisabled(ctx, tok.ID, true); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = s.Authenticate(ctx, secret); e == nil {
+		t.Fatal("disabled token authenticated")
+	}
+	if e = s.UpdateTokenSources(ctx, tok.ID, []string{"alpha", "beta"}); e != nil {
+		t.Fatalf("edit disabled token sources %v", e)
+	}
+	// Re-enabling restores auth with the updated scopes.
+	if e = s.SetTokenDisabled(ctx, tok.ID, false); e != nil {
+		t.Fatal(e)
+	}
+	got, e := s.Authenticate(ctx, secret)
+	if e != nil || !slices.Equal(got.Sources, []string{"alpha", "beta"}) {
+		t.Fatalf("re-enabled auth %+v %v", got, e)
+	}
+
+	// Revoked, expired and missing tokens cannot be toggled.
+	if e = s.SetTokenDisabled(ctx, "missing", true); !errors.Is(e, sql.ErrNoRows) {
+		t.Fatalf("missing token %v", e)
+	}
+	if e = s.Revoke(ctx, tok.ID); e != nil {
+		t.Fatal(e)
+	}
+	if e = s.SetTokenDisabled(ctx, tok.ID, false); !errors.Is(e, ErrTokenInactive) {
+		t.Fatalf("revoked toggle %v", e)
+	}
 }
 func TestExpiryAndRevisionCommit(t *testing.T) {
 	s, e := Open(filepath.Join(t.TempDir(), "db"))

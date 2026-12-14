@@ -5,7 +5,8 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/subtle"
-	_ "embed"
+	"database/sql"
+	"embed"
 	"encoding/json"
 	"errors"
 	"github.com/cca2878/crawlbox/internal/app"
@@ -92,9 +93,12 @@ func (s *Server) Handler() http.Handler {
 		r.Use(s.basic)
 		r.Use(http.NewCrossOriginProtection().Handler)
 		r.Get("/", s.ui)
+		r.Get("/ui.css", s.uiCSS)
 		r.Post("/sources/{source}/trigger", s.trigger)
 		r.Post("/runs/{run}/cancel", s.cancelRun)
 		r.Post("/tokens", s.createToken)
+		r.Post("/tokens/{token}/sources", s.updateTokenSources)
+		r.Post("/tokens/{token}/state", s.setTokenState)
 		r.Post("/kopia-ui-proxy", s.toggleKopiaUIProxy)
 		r.Post("/tokens/{token}/revoke", s.revoke)
 	})
@@ -142,7 +146,7 @@ func (s *Server) basic(next http.Handler) http.Handler {
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -436,9 +440,34 @@ func (s *Server) archive(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-//go:embed ui.html
-var uiHTML string
-var uiTemplate = template.Must(template.New("ui").Parse(uiHTML))
+//go:embed ui/*.html
+var uiTemplatesFS embed.FS
+
+//go:embed ui/ui.css
+var uiCSSBytes []byte
+
+var uiTemplate = template.Must(template.New("ui").Funcs(template.FuncMap{
+	"statusClass": func(status string) string {
+		switch status {
+		case "succeeded", "no_change", "active":
+			return "ok"
+		case "queued", "running", "validating", "snapshotting", "committing":
+			return "run"
+		case "disabled":
+			return "warn"
+		case "failed":
+			return "err"
+		default:
+			return "muted"
+		}
+	},
+}).ParseFS(uiTemplatesFS, "ui/*.html"))
+
+func (s *Server) uiCSS(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	_, _ = w.Write(uiCSSBytes)
+}
 
 // Terminal results take precedence over the last progress event, including
 // for historical records written before this presentation rule existed.
@@ -477,10 +506,17 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, secret string) {
 		Stopping  bool
 		Message   string
 	}
+	type sourceOption struct {
+		ID       string
+		Selected bool
+		Retired  bool
+	}
 	type tokenView struct {
 		catalog.Token
-		Status    string
-		DisplayID string
+		Status        string
+		DisplayID     string
+		Editable      bool
+		SourceOptions []sourceOption
 	}
 	sources := []src{}
 	history := []model.Revision{}
@@ -571,16 +607,34 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, secret string) {
 				status = "revoked"
 			} else if t.Expires != nil && !time.Now().Before(*t.Expires) {
 				status = "expired"
+			} else if t.Disabled {
+				status = "disabled"
 			}
 			displayID := "***.***"
 			if len(t.ID) > 6 {
 				displayID = t.ID[:3] + "***" + t.ID[len(t.ID)-3:] + ".***"
 			}
-			views = append(views, tokenView{t, status, displayID})
+			editable := status == "active" || status == "disabled"
+			var options []sourceOption
+			if editable {
+				for _, srcItem := range sources {
+					options = append(options, sourceOption{
+						ID:       srcItem.ID,
+						Selected: slices.Contains(t.Sources, srcItem.ID),
+					})
+				}
+				for _, id := range t.Sources {
+					if _, ok := s.App.Sources[id]; !ok {
+						options = append(options, sourceOption{ID: id, Selected: true, Retired: true})
+					}
+				}
+				slices.SortFunc(options, func(a, b sourceOption) int { return strings.Compare(a.ID, b.ID) })
+			}
+			views = append(views, tokenView{Token: t, Status: status, DisplayID: displayID, Editable: editable, SourceOptions: options})
 		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = uiTemplate.Execute(w, map[string]any{"Page": page, "KopiaUIProxy": s.KopiaUIProxy, "Secret": secret, "Sources": sources, "History": history, "Runs": runViews, "RunPagination": pagination, "Tokens": views})
+	_ = uiTemplate.ExecuteTemplate(w, "layout", map[string]any{"Page": page, "KopiaUIProxy": s.KopiaUIProxy, "Secret": secret, "Sources": sources, "History": history, "Runs": runViews, "RunPagination": pagination, "Tokens": views})
 }
 func (s *Server) ui(w http.ResponseWriter, r *http.Request) { s.render(w, r, "") }
 func (s *Server) trigger(w http.ResponseWriter, r *http.Request) {
@@ -606,13 +660,62 @@ func (s *Server) createToken(w http.ResponseWriter, r *http.Request) {
 		}
 		expiry = &t
 	}
-	sources := slices.Compact(r.PostForm["sources"])
+	sources := append([]string(nil), r.PostForm["sources"]...)
+	slices.Sort(sources)
+	sources = slices.Compact(sources)
 	_, secret, e := s.App.Store.CreateToken(r.Context(), r.PostForm.Get("name"), sources, expiry)
 	if e != nil {
 		http.Error(w, "invalid name, sources or expiry", 400)
 		return
 	}
 	s.render(w, r, secret)
+}
+func (s *Server) updateTokenSources(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	if e := r.ParseForm(); e != nil {
+		http.Error(w, "invalid form", 400)
+		return
+	}
+	e := s.App.Store.UpdateTokenSources(r.Context(), chi.URLParam(r, "token"), r.PostForm["sources"])
+	if errors.Is(e, sql.ErrNoRows) {
+		http.NotFound(w, r)
+		return
+	}
+	if errors.Is(e, catalog.ErrTokenInactive) {
+		http.Error(w, "token cannot be modified", http.StatusConflict)
+		return
+	}
+	if e != nil {
+		http.Error(w, "invalid sources", http.StatusBadRequest)
+		return
+	}
+	http.Redirect(w, r, "/ui/?page=tokens", http.StatusSeeOther)
+}
+func (s *Server) setTokenState(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1024)
+	if e := r.ParseForm(); e != nil {
+		http.Error(w, "invalid form", 400)
+		return
+	}
+	value := r.PostForm.Get("disabled")
+	if value != "true" && value != "false" {
+		http.Error(w, "invalid disabled value", 400)
+		return
+	}
+	e := s.App.Store.SetTokenDisabled(r.Context(), chi.URLParam(r, "token"), value == "true")
+	if errors.Is(e, sql.ErrNoRows) {
+		http.NotFound(w, r)
+		return
+	}
+	if errors.Is(e, catalog.ErrTokenInactive) {
+		http.Error(w, "token cannot be modified", http.StatusConflict)
+		return
+	}
+	if e != nil {
+		failure(w)
+		return
+	}
+	http.Redirect(w, r, "/ui/?page=tokens", http.StatusSeeOther)
 }
 func (s *Server) revoke(w http.ResponseWriter, r *http.Request) {
 	if e := s.App.Store.Revoke(r.Context(), chi.URLParam(r, "token")); e != nil {

@@ -1,0 +1,32 @@
+{{define "layout"}}<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>crawlbox · 管理界面</title>
+<link rel="stylesheet" href="/ui/ui.css">
+</head>
+<body>
+<div class="wrap">
+<header>
+<h1 class="brand">crawlbox</h1>
+<nav aria-label="主导航">
+<a href="/ui/" {{if eq .Page "sources"}}aria-current="page"{{end}}>数据源</a>
+<a href="/ui/?page=runs" {{if eq .Page "runs"}}aria-current="page"{{end}}>运行记录</a>
+<a href="/ui/?page=revisions" {{if eq .Page "revisions"}}aria-current="page"{{end}}>版本历史</a>
+<a href="/ui/?page=tokens" {{if eq .Page "tokens"}}aria-current="page"{{end}}>API Token</a>
+<a href="/ui/?page=settings" {{if eq .Page "settings"}}aria-current="page"{{end}}>服务设置</a>
+</nav>
+</header>
+<main>
+{{if eq .Page "sources"}}{{template "sources" .}}
+{{else if eq .Page "runs"}}{{template "runs" .}}
+{{else if eq .Page "revisions"}}{{template "revisions" .}}
+{{else if eq .Page "tokens"}}{{template "tokens" .}}
+{{else if eq .Page "settings"}}{{template "settings" .}}
+{{end}}
+</main>
+<footer>crawlbox 管理界面 · 时间均为 UTC</footer>
+</div>
+</body>
+</html>{{end}}

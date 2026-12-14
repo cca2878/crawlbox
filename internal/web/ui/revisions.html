@@ -1,0 +1,34 @@
+{{define "revisions"}}
+<h2>版本历史</h2>
+<p class="lead">每个数据源最近 20 个已发布版本。完整文件浏览使用 Kopia Web UI。</p>
+<div class="table-scroll">
+<table>
+<thead>
+<tr>
+<th>发布时间（UTC）</th>
+<th>数据源</th>
+<th>版本</th>
+<th>详情</th>
+</tr>
+</thead>
+<tbody>{{range .History}}
+<tr>
+<td>{{.CreatedAt.UTC.Format "2006-01-02 15:04:05"}}</td>
+<td><strong>{{.Source}}</strong></td>
+<td><code>{{.ID}}</code></td>
+<td>
+<details>
+<summary>{{len .Changes}} 项文件变更 · {{len .ArtifactChanges}} 项 artifact 变更</summary>
+<p>父版本：{{if .Parent}}<code>{{.Parent}}</code>{{else}}无（首个版本）{{end}}</p>
+<p>完整文件：{{len .Files}} 个；Artifacts：{{len .Artifacts}} 个。</p>
+</details>
+</td>
+</tr>
+{{else}}
+<tr>
+<td colspan="4" class="muted">暂无已发布版本。</td>
+</tr>
+{{end}}</tbody>
+</table>
+</div>
+{{end}}

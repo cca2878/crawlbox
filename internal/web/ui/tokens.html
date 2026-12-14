@@ -1,0 +1,86 @@
+{{define "tokens"}}
+<h2>API Token</h2>
+{{if .Secret}}
+<section class="card card-highlight" aria-labelledby="secret-heading">
+<h3 id="secret-heading">请保存 Token</h3>
+<p>明文仅在本次创建后显示一次，请立即复制保存。</p>
+<p><code>{{.Secret}}</code></p>
+<p><a href="/ui/?page=tokens">已保存，返回列表</a></p>
+</section>
+{{end}}
+<p class="lead">用于读取公开数据 API，与管理员登录凭据相互独立。</p>
+<div class="table-scroll">
+<table>
+<thead>
+<tr>
+<th>名称 / Token 标识</th>
+<th>数据源范围</th>
+<th>创建日期（UTC）</th>
+<th>有效期至（UTC）</th>
+<th>状态 / 操作</th>
+</tr>
+</thead>
+<tbody>{{range .Tokens}}
+<tr>
+<td><strong>{{.Name}}</strong><br><code>{{.DisplayID}}</code></td>
+<td><div class="tag-list">{{range .Sources}}<span class="tag">{{.}}</span>{{end}}</div></td>
+<td>{{.Created.UTC.Format "2006-01-02 15:04"}}</td>
+<td>{{if .Expires}}{{.Expires.UTC.Format "2006-01-02 15:04"}}{{else}}不过期{{end}}</td>
+<td>
+<div class="actions">
+<div class="action-row">
+<span class="badge badge-{{statusClass .Status}}">{{.Status}}</span>
+{{if .Editable}}
+<form method="post" action="/ui/tokens/{{.ID}}/state">{{if .Disabled}}<button name="disabled" value="false" class="btn-primary">启用</button>{{else}}<button name="disabled" value="true">禁用</button>{{end}}</form>
+{{end}}
+</div>
+{{if .Editable}}
+<details>
+<summary>编辑范围…</summary>
+<form method="post" action="/ui/tokens/{{.ID}}/sources">
+<fieldset>
+<legend>授权数据源（至少选一项）</legend>
+<div class="check-list">{{range .SourceOptions}}
+<label class="check-item"><input type="checkbox" name="sources" value="{{.ID}}" {{if .Selected}}checked{{end}}><span>{{.ID}}{{if .Retired}}（已停用）{{end}}</span></label>
+{{end}}</div>
+</fieldset>
+<div class="form-actions"><button class="btn-primary">保存范围</button></div>
+</form>
+</details>
+{{end}}
+{{if not .Revoked}}
+<details>
+<summary>撤销…</summary>
+<p>撤销后不可恢复，且无法发起新的请求。</p>
+<form method="post" action="/ui/tokens/{{.ID}}/revoke"><button class="btn-danger">确认撤销</button></form>
+</details>
+{{end}}
+</div>
+</td>
+</tr>
+{{else}}
+<tr>
+<td colspan="5" class="muted">尚未创建 Token。</td>
+</tr>
+{{end}}</tbody>
+</table>
+</div>
+<details>
+<summary>创建 Token</summary>
+<form class="stack" method="post" action="/ui/tokens">
+<label>名称<input name="name" required maxlength="100" autocomplete="off"></label>
+<fieldset>
+<legend>数据源范围（至少选一项）</legend>
+<div class="check-list">{{range .Sources}}
+<label class="check-item"><input type="checkbox" name="sources" value="{{.ID}}"><span>{{.ID}}</span></label>
+{{else}}
+<span class="muted">当前无可授权数据源。</span>
+{{end}}</div>
+</fieldset>
+<label>过期时间（UTC，可选）<input type="datetime-local" name="expires"></label>
+<p class="muted">留空则不过期。Token 明文只在创建后显示一次。</p>
+<div class="form-actions"><button class="btn-primary">创建 Token</button></div>
+</form>
+</details>
+<p class="muted">有效 Token 可随时暂停/启用或调整授权数据源并立即生效；有效期不可修改，永久撤销不可恢复。</p>
+{{end}}

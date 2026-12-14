@@ -18,7 +18,7 @@ Each configured plugin is compiled to machine code before the web listener opens
 
 Cache defaults to a 20 GiB soft limit; current state is outside that limit; the plugin compilation cache is separate from it. Cache contents may be removed while the process is stopped. Staging leftovers after a crash are disposable after recovery. Configuration reload is by restart; schedules do not replay missed intervals. Default global collection concurrency is one. The timeout covers the whole run, including queue wait.
 
-The process logs startup/error context, not Authorization headers or full token secrets. UI credentials are bcrypt hashes in an external file. Token secrets are random 256-bit values, stored as SHA-256 digests with a public lookup ID. Token scope and expiry are immutable; rotate by creating a new token and revoking the old one.
+The process logs startup/error context, not Authorization headers or full token secrets. UI credentials are bcrypt hashes in an external file. Token secrets are random 256-bit values, stored as SHA-256 digests with a public lookup ID. Unrevoked, unexpired tokens can be temporarily disabled and re-enabled (retaining their authorized sources while returning HTTP 401), and their authorized source scopes can be edited in place without changing the secret; newly added sources must be active, while retired sources already on the token may be kept or removed. Opening a catalog written before `disabled` existed backfills `"disabled":false` idempotently. Expiry remains immutable and revocation is permanent; rotate by creating a new token and revoking the old one.
 
 ## Stopping a run and process termination
 

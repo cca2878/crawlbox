@@ -1,0 +1,42 @@
+{{define "runs"}}
+<h2>运行记录</h2>
+<p class="lead">可强制结束排队、采集或验证中的单次任务；清理完成后显示 interrupted。进入快照与提交阶段后不可取消。</p>
+<div class="table-scroll">
+<table>
+<thead>
+<tr>
+<th>开始时间（UTC）</th>
+<th>数据源</th>
+<th>状态</th>
+<th>进度 / 结果</th>
+</tr>
+</thead>
+<tbody>{{range .Runs}}
+<tr>
+<td>{{.Started.UTC.Format "2006-01-02 15:04:05"}}</td>
+<td><strong>{{.Source}}</strong></td>
+<td>{{if .Stopping}}<span class="badge badge-run">正在结束</span>{{else}}<span class="badge badge-{{statusClass .Status}}">{{.Status}}</span>{{end}}</td>
+<td>{{.Message}}
+<details>
+<summary>{{if .Error}}错误详情{{else}}运行详情{{end}}</summary>
+{{if or (eq .Status "succeeded") (eq .Status "no_change")}}{{if .Run.Message}}<p>插件结果：{{.Run.Message}}</p>{{end}}{{end}}
+{{if .Error}}<p class="error-text">{{.Error}}</p>{{end}}<p>运行 ID：<code>{{.ID}}</code></p>{{if .Finished}}<p>结束时间（UTC）：{{.Finished.UTC.Format "2006-01-02 15:04:05"}}</p>{{end}}</details>
+{{if .CanCancel}}
+<details><summary>强制结束此任务…</summary>
+<p>此次未提交的采集结果将被丢弃。定时调度仍会在下一次触发。</p>
+<form method="post" action="/ui/runs/{{.ID}}/cancel"><button class="btn-danger">确认结束</button></form>
+</details>
+{{end}}
+</td>
+</tr>
+{{else}}
+<tr>
+<td colspan="4" class="muted">暂无运行记录。</td>
+</tr>
+{{end}}</tbody>
+</table>
+</div>
+<nav class="pagination" aria-label="运行记录分页">
+<p>{{if .RunPagination.Previous}}<a href="/ui/?page=runs&amp;runs_page={{.RunPagination.Previous}}">上一页</a> · {{end}}第 {{.RunPagination.Number}} / {{.RunPagination.Pages}} 页，共 {{.RunPagination.Total}} 条{{if .RunPagination.Next}} · <a href="/ui/?page=runs&amp;runs_page={{.RunPagination.Next}}">下一页</a>{{end}}</p>
+</nav>
+{{end}}
