@@ -101,6 +101,38 @@ func TestBuildReusesInheritedDigestAndHashesReplacement(t *testing.T) {
 	}
 }
 
+func TestBuildReusesStagedDigestAndChecksSize(t *testing.T) {
+	dir := t.TempDir()
+	fileObj := filepath.Join(dir, "file")
+	artObj := filepath.Join(dir, "art")
+	if err := os.WriteFile(fileObj, []byte("abc"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(artObj, []byte("xy"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c := rt.Candidate{
+		Files:           map[string]string{"f": fileObj},
+		Artifacts:       map[string]string{"a": artObj},
+		FileEntries:     map[string]wire.Entry{"f": {Path: "f", Size: 3, SHA256: "staged-file-digest"}},
+		ArtifactEntries: map[string]wire.Entry{"a": {Path: "a", Size: 2, SHA256: "staged-art-digest"}},
+	}
+	r, err := Build(t.TempDir(), "", model.Revision{}, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Files) != 1 || r.Files[0].SHA256 != "staged-file-digest" {
+		t.Fatalf("file entry %+v", r.Files)
+	}
+	if len(r.Artifacts) != 1 || r.Artifacts[0].SHA256 != "staged-art-digest" {
+		t.Fatalf("artifact entry %+v", r.Artifacts)
+	}
+	c.FileEntries["f"] = wire.Entry{Path: "f", Size: 99, SHA256: "staged-file-digest"}
+	if _, err := Build(t.TempDir(), "", model.Revision{}, c); err == nil {
+		t.Fatal("staged size mismatch accepted")
+	}
+}
+
 // Other backend operations must not be called while preparing current.
 type restoreCallback struct {
 	kopia.Backend

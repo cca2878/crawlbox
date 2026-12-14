@@ -155,7 +155,7 @@ func (s *Server) sources(w http.ResponseWriter, r *http.Request) {
 	t := r.Context().Value(authKey{}).(catalog.Token)
 	out := []map[string]string{}
 	for _, id := range t.Sources {
-		if _, e := s.App.Store.Revision(r.Context(), id, "latest"); e == nil {
+		if _, e := s.App.Store.Head(r.Context(), id); e == nil {
 			name := id
 			if v, ok := s.App.Sources[id]; ok && v.Config.Name != "" {
 				name = v.Config.Name
@@ -302,26 +302,40 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, kind string) 
 		return
 	}
 	s.mu.Lock()
-	s.trimCache("")
 	dir := filepath.Join(s.App.Config.DataDir, "cache", v.ID, kind)
 	p := filepath.Join(dir, filepath.FromSlash(name))
 	e := os.MkdirAll(filepath.Dir(p), 0700)
+	missed := false
 	if e == nil {
-		got, err := rt.FileEntry(p, name)
-		if err != nil || got != *entry {
+		if st, err := os.Stat(p); err != nil || !st.Mode().IsRegular() || st.Size() != entry.Size {
+			missed = true
+			s.trimCache("")
 			_ = os.Remove(p)
-			e = s.App.Backend.Restore(r.Context(), v.Snapshot, kind+"/"+name, p)
+			var tmpDir string
+			tmpDir, e = os.MkdirTemp(filepath.Dir(p), ".restore-*")
 			if e == nil {
-				got, e = rt.FileEntry(p, name)
-				if e == nil && got != *entry {
-					e = errors.New("historical digest mismatch")
+				tmpFile := filepath.Join(tmpDir, "file")
+				e = s.App.Backend.Restore(r.Context(), v.Snapshot, kind+"/"+name, tmpFile)
+				if e == nil {
+					var got wire.Entry
+					got, e = rt.FileEntry(tmpFile, name)
+					if e == nil && got != *entry {
+						e = errors.New("historical digest mismatch")
+					}
+					if e == nil {
+						e = os.Rename(tmpFile, p)
+					}
 				}
+				_ = os.RemoveAll(tmpDir)
 			}
 		}
 	}
 	var f *os.File
 	if e == nil {
 		f, e = os.Open(p)
+	}
+	if missed {
+		s.trimCache("")
 	}
 	s.mu.Unlock()
 	if e != nil {
@@ -340,20 +354,21 @@ func (s *Server) archive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	defer s.trimCache("")
-	s.trimCache("")
 	root := filepath.Join(s.App.Config.DataDir, "cache", v.ID)
-	if e := os.MkdirAll(root, 0700); e != nil {
-		failure(w)
-		return
-	}
 	p := filepath.Join(root, "archive.tar.gz")
 	if f, e := os.Open(p); e == nil {
+		s.mu.Unlock()
 		defer f.Close()
 		w.Header().Set("Content-Type", "application/gzip")
 		w.Header().Set("Content-Disposition", `attachment; filename="`+v.ID+`.tar.gz"`)
 		http.ServeContent(w, r, v.ID+".tar.gz", v.CreatedAt, f)
+		return
+	}
+	defer s.mu.Unlock()
+	defer s.trimCache("")
+	s.trimCache("")
+	if e := os.MkdirAll(root, 0700); e != nil {
+		failure(w)
 		return
 	}
 	tmp, e := os.MkdirTemp(root, "archive-")
@@ -456,25 +471,57 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, secret string) {
 		ID, Next, Revision, Status, Progress, Error string
 		Active                                      bool
 	}
+	type runView struct {
+		model.Run
+		CanCancel bool
+		Stopping  bool
+		Message   string
+	}
+	type tokenView struct {
+		catalog.Token
+		Status    string
+		DisplayID string
+	}
 	sources := []src{}
 	history := []model.Revision{}
-	for id := range s.App.Sources {
-		next := "manual"
-		if n := s.App.Next(id); !n.IsZero() {
-			next = n.UTC().Format(time.RFC3339)
-		}
-		v, _ := s.App.Store.Revision(r.Context(), id, "latest")
-		if revisions, e := s.App.Store.Revisions(r.Context(), id); e == nil {
-			history = append(history, revisions[:min(20, len(revisions))]...)
-		}
-		sources = append(sources, src{ID: id, Next: next, Revision: v.ID})
-	}
-	slices.SortFunc(sources, func(a, b src) int { return strings.Compare(a.ID, b.ID) })
-	var runs []model.Run
-	var e error
+	runViews := []runView{}
+	views := []tokenView{}
 	pagination := struct{ Number, Pages, Total, Previous, Next int }{}
-	if page == "runs" {
+
+	switch page {
+	case "sources":
+		for id := range s.App.Sources {
+			next := "manual"
+			if n := s.App.Next(id); !n.IsZero() {
+				next = n.UTC().Format(time.RFC3339)
+			}
+			revID, _ := s.App.Store.Head(r.Context(), id)
+			sources = append(sources, src{ID: id, Next: next, Revision: revID})
+		}
+		slices.SortFunc(sources, func(a, b src) int { return strings.Compare(a.ID, b.ID) })
+		runs, e := s.App.Store.Runs(r.Context())
+		if e != nil {
+			failure(w)
+			return
+		}
+		// Runs are newest first. Show the latest available record for each source.
+		for i := range sources {
+			for _, run := range runs {
+				if run.Source == sources[i].ID {
+					sources[i].Status = run.Status
+					sources[i].Progress = runMessage(run)
+					sources[i].Error = run.Error
+					switch run.Status {
+					case "queued", "running", "validating", "snapshotting", "committing":
+						sources[i].Active = true
+					}
+					break
+				}
+			}
+		}
+	case "runs":
 		const pageSize = 20
+		var e error
 		pagination.Total, e = s.App.Store.RunCount(r.Context())
 		if e != nil {
 			failure(w)
@@ -492,63 +539,45 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, secret string) {
 		if pagination.Number < pagination.Pages {
 			pagination.Next = pagination.Number + 1
 		}
-		runs, e = s.App.Store.RunsPage(r.Context(), pageSize, (pagination.Number-1)*pageSize)
-	} else {
-		runs, e = s.App.Store.Runs(r.Context())
-	}
-	if e != nil {
-		failure(w)
-		return
-	}
-	// Runs are newest first. Show the latest available record for each source.
-	for i := range sources {
+		runs, e := s.App.Store.RunsPage(r.Context(), pageSize, (pagination.Number-1)*pageSize)
+		if e != nil {
+			failure(w)
+			return
+		}
+		runViews = make([]runView, 0, len(runs))
 		for _, run := range runs {
-			if run.Source == sources[i].ID {
-				sources[i].Status = run.Status
-				sources[i].Progress = runMessage(run)
-				sources[i].Error = run.Error
-				switch run.Status {
-				case "queued", "running", "validating", "snapshotting", "committing":
-					sources[i].Active = true
-				}
-				break
+			runViews = append(runViews, runView{Run: run, Message: runMessage(run), CanCancel: s.App.CanCancel(run.ID), Stopping: s.App.CancellationRequested(run.ID)})
+		}
+	case "revisions":
+		for id := range s.App.Sources {
+			if revisions, _, e := s.App.Store.RevisionsPage(r.Context(), id, 20, 0); e == nil {
+				history = append(history, revisions...)
 			}
 		}
-	}
-	slices.SortFunc(history, func(a, b model.Revision) int { return b.CreatedAt.Compare(a.CreatedAt) })
-	type runView struct {
-		model.Run
-		CanCancel bool
-		Stopping  bool
-		Message   string
-	}
-	runViews := make([]runView, 0, len(runs))
-	for _, run := range runs {
-		runViews = append(runViews, runView{Run: run, Message: runMessage(run), CanCancel: s.App.CanCancel(run.ID), Stopping: s.App.CancellationRequested(run.ID)})
-	}
-	tokens, e := s.App.Store.Tokens(r.Context())
-	if e != nil {
-		failure(w)
-		return
-	}
-	type tokenView struct {
-		catalog.Token
-		Status    string
-		DisplayID string
-	}
-	views := []tokenView{}
-	for _, t := range tokens {
-		status := "active"
-		if t.Revoked {
-			status = "revoked"
-		} else if t.Expires != nil && !time.Now().Before(*t.Expires) {
-			status = "expired"
+		slices.SortFunc(history, func(a, b model.Revision) int { return b.CreatedAt.Compare(a.CreatedAt) })
+	case "tokens":
+		for id := range s.App.Sources {
+			sources = append(sources, src{ID: id})
 		}
-		displayID := "***.***"
-		if len(t.ID) > 6 {
-			displayID = t.ID[:3] + "***" + t.ID[len(t.ID)-3:] + ".***"
+		slices.SortFunc(sources, func(a, b src) int { return strings.Compare(a.ID, b.ID) })
+		tokens, e := s.App.Store.Tokens(r.Context())
+		if e != nil {
+			failure(w)
+			return
 		}
-		views = append(views, tokenView{t, status, displayID})
+		for _, t := range tokens {
+			status := "active"
+			if t.Revoked {
+				status = "revoked"
+			} else if t.Expires != nil && !time.Now().Before(*t.Expires) {
+				status = "expired"
+			}
+			displayID := "***.***"
+			if len(t.ID) > 6 {
+				displayID = t.ID[:3] + "***" + t.ID[len(t.ID)-3:] + ".***"
+			}
+			views = append(views, tokenView{t, status, displayID})
+		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_ = uiTemplate.Execute(w, map[string]any{"Page": page, "KopiaUIProxy": s.KopiaUIProxy, "Secret": secret, "Sources": sources, "History": history, "Runs": runViews, "RunPagination": pagination, "Tokens": views})

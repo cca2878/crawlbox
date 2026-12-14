@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -415,6 +416,9 @@ func sameEntries(a, b []wire.Entry) bool {
 	if len(a) != len(b) {
 		return false
 	}
+	if slices.Equal(a, b) {
+		return true
+	}
 	index := make(map[string]wire.Entry, len(a))
 	for _, e := range a {
 		index[e.Path] = e
@@ -442,12 +446,16 @@ func writeFile(p string, b []byte) error {
 	}
 	return ce
 }
-func copyFile(ctx context.Context, src, dst string) error {
+func copyFile(ctx context.Context, src, dst string, createdDirs map[string]bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if e := os.MkdirAll(filepath.Dir(dst), 0700); e != nil {
-		return e
+	dir := filepath.Dir(dst)
+	if !createdDirs[dir] {
+		if e := os.MkdirAll(dir, 0700); e != nil {
+			return e
+		}
+		createdDirs[dir] = true
 	}
 	if e := os.Link(src, dst); e == nil {
 		return nil
@@ -476,10 +484,13 @@ func build(ctx context.Context, root, previous string, prev model.Revision, c rt
 	r.Files = []wire.Entry{}
 	r.Artifacts = []wire.Entry{}
 	r.Changes = []model.Change{}
+	createdDirs := map[string]bool{}
 	for _, dir := range []string{"files", "artifacts"} {
-		if e := os.MkdirAll(filepath.Join(root, dir), 0700); e != nil {
+		full := filepath.Join(root, dir)
+		if e := os.MkdirAll(full, 0700); e != nil {
 			return r, e
 		}
+		createdDirs[full] = true
 	}
 	old := map[string]wire.Entry{}
 	for _, f := range prev.Files {
@@ -509,15 +520,26 @@ func build(ctx context.Context, root, previous string, prev model.Revision, c rt
 			return r, errors.New("invalid candidate path")
 		}
 		dst := filepath.Join(root, "files", filepath.FromSlash(p))
-		if e := copyFile(ctx, paths[p], dst); e != nil {
+		if e := copyFile(ctx, paths[p], dst, createdDirs); e != nil {
 			return r, e
 		}
 		entry, inherited := old[p]
 		if _, replaced := c.Files[p]; replaced || !inherited {
-			var e error
-			entry, e = rt.FileEntryContext(ctx, dst, p)
-			if e != nil {
-				return r, e
+			if staged, ok := c.FileEntries[p]; ok {
+				st, e := os.Lstat(dst)
+				if e != nil {
+					return r, e
+				}
+				if !st.Mode().IsRegular() || st.Size() != staged.Size {
+					return r, errors.New("staged file metadata mismatch")
+				}
+				entry = staged
+			} else {
+				var e error
+				entry, e = rt.FileEntryContext(ctx, dst, p)
+				if e != nil {
+					return r, e
+				}
 			}
 		} else {
 			// Host-owned immutable files retain their committed digest. Check
@@ -552,12 +574,25 @@ func build(ctx context.Context, root, previous string, prev model.Revision, c rt
 			return r, errors.New("invalid artifact path")
 		}
 		dst := filepath.Join(root, "artifacts", filepath.FromSlash(p))
-		if e := copyFile(ctx, c.Artifacts[p], dst); e != nil {
+		if e := copyFile(ctx, c.Artifacts[p], dst, createdDirs); e != nil {
 			return r, e
 		}
-		entry, e := rt.FileEntryContext(ctx, dst, p)
-		if e != nil {
-			return r, e
+		var entry wire.Entry
+		if staged, ok := c.ArtifactEntries[p]; ok {
+			st, e := os.Lstat(dst)
+			if e != nil {
+				return r, e
+			}
+			if !st.Mode().IsRegular() || st.Size() != staged.Size {
+				return r, errors.New("staged artifact metadata mismatch")
+			}
+			entry = staged
+		} else {
+			var e error
+			entry, e = rt.FileEntryContext(ctx, dst, p)
+			if e != nil {
+				return r, e
+			}
 		}
 		r.Artifacts = append(r.Artifacts, entry)
 	}
@@ -655,7 +690,9 @@ func (a *App) current(ctx context.Context, r model.Revision, progress func(strin
 	defer unlock()
 	dst := filepath.Join(a.Config.DataDir, "current", r.Source)
 	if b, e := os.ReadFile(filepath.Join(dst, "revision.json")); e == nil {
-		var cached model.Revision
+		var cached struct {
+			ID string `json:"id"`
+		}
 		if json.Unmarshal(b, &cached) == nil && cached.ID == r.ID {
 			// The cache is application-owned and was validated before installation.
 			// Integrity scrubbing is not part of each collection check.
@@ -723,10 +760,12 @@ func (a *App) Recover(ctx context.Context) error {
 		if !config.ValidID(src) || !config.ValidID(id) {
 			return errors.New("invalid snapshot identity")
 		}
-		if _, e = a.Store.Revision(ctx, src, id); e == nil {
-			continue
-		} else if !errors.Is(e, sql.ErrNoRows) {
+		exists, e := a.Store.HasRevision(ctx, src, id)
+		if e != nil {
 			return e
+		}
+		if exists {
+			continue
 		}
 		dir, e := os.MkdirTemp(filepath.Join(a.Config.DataDir, "staging"), "recover-")
 		if e != nil {
@@ -760,11 +799,11 @@ func (a *App) Recover(ctx context.Context) error {
 	for len(pending) > 0 {
 		advanced := false
 		for id, r := range pending {
-			head, e := a.Store.Revision(ctx, r.Source, "latest")
+			head, e := a.Store.Head(ctx, r.Source)
 			if e != nil && !errors.Is(e, sql.ErrNoRows) {
 				return e
 			}
-			if head.ID != r.Parent {
+			if head != r.Parent {
 				continue
 			}
 			if e = a.Store.Commit(ctx, r); e != nil {

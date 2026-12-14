@@ -148,6 +148,22 @@ func TestRevisionsPagination(t *testing.T) {
 	if e != nil || total != 0 || len(none) != 0 {
 		t.Fatalf("unknown source %v %d %v", ids(none), total, e)
 	}
+	head, e := s.Head(ctx, "one")
+	if e != nil || head != "rev4" {
+		t.Fatalf("head %q %v", head, e)
+	}
+	if _, e := s.Head(ctx, "absent"); e == nil {
+		t.Fatal("absent source head succeeded")
+	}
+	if ok, e := s.HasRevision(ctx, "one", "rev2"); e != nil || !ok {
+		t.Fatalf("existing revision %v %v", ok, e)
+	}
+	if ok, e := s.HasRevision(ctx, "one", "missing"); e != nil || ok {
+		t.Fatalf("missing revision %v %v", ok, e)
+	}
+	if ok, e := s.HasRevision(ctx, "other", "rev2"); e != nil || ok {
+		t.Fatalf("wrong source revision %v %v", ok, e)
+	}
 }
 
 func ids(list []model.Revision) []string {

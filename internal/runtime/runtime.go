@@ -15,6 +15,7 @@ import (
 	"github.com/gobwas/glob"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"github.com/tetratelabs/wazero"
+	"hash"
 	"io"
 	"log/slog"
 	"net"
@@ -63,10 +64,11 @@ func FileEntryContext(ctx context.Context, p, name string) (wire.Entry, error) {
 type Object struct {
 	Path   string
 	Sealed bool
-	// Entry carries the committed metadata of an object opened from the
-	// previous revision. The catalog already holds that digest, so answering
-	// stat from it avoids reading the bytes again.
-	Entry *wire.Entry
+	// Entry carries the verified metadata of a sealed object (from the catalog
+	// for inherited files, or computed while streaming host-written bytes).
+	Entry  *wire.Entry
+	hasher hash.Hash
+	size   int64
 }
 
 // Previous describes the committed revision a run inherits from: where its
@@ -80,10 +82,12 @@ type Previous struct {
 	ArtifactEntries []wire.Entry
 }
 type Candidate struct {
-	Files     map[string]string
-	Artifacts map[string]string
-	Deletes   map[string]bool
-	Result    wire.Result
+	Files           map[string]string
+	Artifacts       map[string]string
+	FileEntries     map[string]wire.Entry
+	ArtifactEntries map[string]wire.Entry
+	Deletes         map[string]bool
+	Result          wire.Result
 }
 type Host struct {
 	Source            config.Source
@@ -95,6 +99,7 @@ type Host struct {
 	entries           []wire.Entry
 	index             map[string]wire.Entry
 	artifactIndex     map[string]wire.Entry
+	hostGlobs         []glob.Glob
 	mu                sync.Mutex
 	objects           map[string]*Object
 	used              int64
@@ -111,11 +116,19 @@ const (
 )
 
 func NewHost(s config.Source, d wire.Descriptor, dir string, prev Previous, progress func(string)) *Host {
-	h := &Host{Source: s, Descriptor: d, Dir: dir, Previous: prev.Files, PreviousArtifacts: prev.Artifacts, Progress: progress, objects: map[string]*Object{}, candidate: Candidate{Files: map[string]string{}, Artifacts: map[string]string{}, Deletes: map[string]bool{}}, slots: make(chan struct{}, s.DownloadParallel)}
+	h := &Host{Source: s, Descriptor: d, Dir: dir, Previous: prev.Files, PreviousArtifacts: prev.Artifacts, Progress: progress, objects: map[string]*Object{}, candidate: Candidate{Files: map[string]string{}, Artifacts: map[string]string{}, FileEntries: map[string]wire.Entry{}, ArtifactEntries: map[string]wire.Entry{}, Deletes: map[string]bool{}}, slots: make(chan struct{}, s.DownloadParallel)}
 	h.entries = append([]wire.Entry(nil), prev.Entries...)
 	sort.Slice(h.entries, func(i, j int) bool { return h.entries[i].Path < h.entries[j].Path })
-	h.index = index(prev.Entries)
 	h.artifactIndex = index(prev.ArtifactEntries)
+	h.hostGlobs = make([]glob.Glob, 0, len(d.Hosts))
+	for _, v := range d.Hosts {
+		// '.' is a separator, so a wildcard covers one label rather than an
+		// arbitrary depth: *.example.com requests api.example.com and not
+		// a.b.example.com, keeping the requested surface as narrow as it reads.
+		if g, e := glob.Compile(v, '.'); e == nil {
+			h.hostGlobs = append(h.hostGlobs, g)
+		}
+	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = nil
 	tr.ResponseHeaderTimeout = 30 * time.Second
@@ -180,16 +193,14 @@ func (h *Host) allow(u *url.URL) error {
 	for _, v := range h.Source.Hosts {
 		if strings.EqualFold(v, u.Host) {
 			grant = true
+			break
 		}
 	}
 	request := false
-	for _, v := range h.Descriptor.Hosts {
-		// '.' is a separator, so a wildcard covers one label rather than an
-		// arbitrary depth: *.example.com requests api.example.com and not
-		// a.b.example.com, keeping the requested surface as narrow as it reads.
-		g, e := glob.Compile(v, '.')
-		if e == nil && (g.Match(u.Host) || g.Match(u.Hostname())) {
+	for _, g := range h.hostGlobs {
+		if g.Match(u.Host) || g.Match(u.Hostname()) {
 			request = true
+			break
 		}
 	}
 	if !grant || !request {
@@ -279,7 +290,8 @@ func (h *Host) Call(ctx context.Context, q wire.Request) (wire.Response, error) 
 		if e != nil {
 			return r, e
 		}
-		n, e := io.Copy(f, io.LimitReader(resp.Body, remaining+1))
+		sum := sha256.New()
+		n, e := io.Copy(io.MultiWriter(f, sum), io.LimitReader(resp.Body, remaining+1))
 		ce := f.Close()
 		h.used += n
 		if e != nil {
@@ -292,6 +304,7 @@ func (h *Host) Call(ctx context.Context, q wire.Request) (wire.Response, error) 
 			return r, errors.New("staging quota exceeded")
 		}
 		o.Sealed = true
+		o.Entry = &wire.Entry{Size: n, SHA256: hex.EncodeToString(sum.Sum(nil))}
 		r.Handle = id
 		r.Size = n
 		r.Status = resp.StatusCode
@@ -322,7 +335,10 @@ func (h *Host) Call(ctx context.Context, q wire.Request) (wire.Response, error) 
 		}
 		return r, nil
 	case "create":
-		id, _, e := h.newObject()
+		id, o, e := h.newObject()
+		if e == nil {
+			o.hasher = sha256.New()
+		}
 		r.Handle = id
 		return r, e
 	case "previous_file", "previous_artifact":
@@ -344,15 +360,18 @@ func (h *Host) Call(ctx context.Context, q wire.Request) (wire.Response, error) 
 		if !st.Mode().IsRegular() {
 			return r, errors.New("not regular file")
 		}
-		known := h.index
-		if q.Op == "previous_artifact" {
-			known = h.artifactIndex
-		}
 		o := &Object{Path: p, Sealed: true}
+		h.mu.Lock()
+		known := h.artifactIndex
+		if q.Op == "previous_file" {
+			if h.index == nil {
+				h.index = index(h.entries)
+			}
+			known = h.index
+		}
 		if committed, ok := known[q.Path]; ok && committed.Size == st.Size() {
 			o.Entry = &committed
 		}
-		h.mu.Lock()
 		id := fmt.Sprintf("previous-%d", len(h.objects))
 		h.objects[id] = o
 		h.mu.Unlock()
@@ -412,10 +431,19 @@ func (h *Host) Call(ctx context.Context, q wire.Request) (wire.Response, error) 
 		ce := f.Close()
 		h.used += int64(n)
 		if e != nil {
+			o.hasher = nil
 			return r, e
+		}
+		if o.hasher != nil {
+			o.hasher.Write(q.Data[:n])
+			o.size += int64(n)
 		}
 		return r, ce
 	case "close":
+		if !o.Sealed && o.hasher != nil {
+			o.Entry = &wire.Entry{Size: o.size, SHA256: hex.EncodeToString(o.hasher.Sum(nil))}
+			o.hasher = nil
+		}
 		o.Sealed = true
 		return r, nil
 	case "read":
@@ -455,8 +483,10 @@ func (h *Host) Call(ctx context.Context, q wire.Request) (wire.Response, error) 
 			return r, errors.New("object must be sealed")
 		}
 		dst := h.candidate.Files
+		entriesDst := h.candidate.FileEntries
 		if q.Op == "publish_artifact" {
 			dst = h.candidate.Artifacts
+			entriesDst = h.candidate.ArtifactEntries
 		} else if h.candidate.Deletes[q.Path] {
 			return r, errors.New("conflicting operation")
 		}
@@ -464,6 +494,11 @@ func (h *Host) Call(ctx context.Context, q wire.Request) (wire.Response, error) 
 			return r, errors.New("duplicate publication")
 		}
 		dst[q.Path] = o.Path
+		if o.Entry != nil {
+			entry := *o.Entry
+			entry.Path = q.Path
+			entriesDst[q.Path] = entry
+		}
 		return r, nil
 	}
 	return r, errors.New("unknown operation")

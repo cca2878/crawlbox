@@ -240,3 +240,57 @@ func TestPrivateTargetsNeedAnExplicitGrant(t *testing.T) {
 		t.Fatalf("an explicit grant must permit the target: %v %+v", e, r)
 	}
 }
+
+func TestStagedObjectsPrecomputeDigest(t *testing.T) {
+	body := []byte("downloaded payload")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	h := NewHost(config.Source{Hosts: []string{u.Host}, AllowPrivateTargets: true, StagingBytes: 1024, DownloadParallel: 1},
+		wire.Descriptor{Hosts: []string{"127.0.0.1"}}, t.TempDir(), Previous{}, nil)
+	defer h.Close()
+	ctx := context.Background()
+
+	httpResp, e := h.Call(ctx, wire.Request{Op: "http", URL: srv.URL})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = h.Call(ctx, wire.Request{Op: "publish_file", Handle: httpResp.Handle, Path: "a.bin"}); e != nil {
+		t.Fatal(e)
+	}
+	if got := h.candidate.FileEntries["a.bin"]; got != (wire.Entry{Path: "a.bin", Size: int64(len(body)), SHA256: Sum(body)}) {
+		t.Fatalf("http staged entry %+v", got)
+	}
+	// Replace file on disk with same size to prove stat answers from the cached
+	// digest computed while staging rather than re-reading disk.
+	if e = os.WriteFile(h.objects[httpResp.Handle].Path, bytes.Repeat([]byte("x"), len(body)), 0600); e != nil {
+		t.Fatal(e)
+	}
+	st, e := h.Call(ctx, wire.Request{Op: "stat", Handle: httpResp.Handle})
+	if e != nil || st.SHA256 != Sum(body) || st.Size != int64(len(body)) {
+		t.Fatalf("stat after http %+v %v", st, e)
+	}
+
+	written := []byte("written artifact")
+	c, e := h.Call(ctx, wire.Request{Op: "create"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = h.Call(ctx, wire.Request{Op: "write", Handle: c.Handle, Data: written[:7]}); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = h.Call(ctx, wire.Request{Op: "write", Handle: c.Handle, Data: written[7:]}); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = h.Call(ctx, wire.Request{Op: "close", Handle: c.Handle}); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = h.Call(ctx, wire.Request{Op: "publish_artifact", Handle: c.Handle, Path: "meta.txt"}); e != nil {
+		t.Fatal(e)
+	}
+	if got := h.candidate.ArtifactEntries["meta.txt"]; got != (wire.Entry{Path: "meta.txt", Size: int64(len(written)), SHA256: Sum(written)}) {
+		t.Fatalf("written staged entry %+v", got)
+	}
+}

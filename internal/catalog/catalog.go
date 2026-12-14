@@ -191,6 +191,19 @@ func (s *Store) Commit(ctx context.Context, r model.Revision) error {
 	}
 	return tx.Commit()
 }
+func (s *Store) Head(ctx context.Context, source string) (string, error) {
+	var id string
+	e := s.DB.QueryRowContext(ctx, "SELECT revision FROM heads WHERE source=?", source).Scan(&id)
+	return id, e
+}
+func (s *Store) HasRevision(ctx context.Context, source, id string) (bool, error) {
+	var one int
+	e := s.DB.QueryRowContext(ctx, "SELECT 1 FROM revisions WHERE source=? AND id=?", source, id).Scan(&one)
+	if errors.Is(e, sql.ErrNoRows) {
+		return false, nil
+	}
+	return e == nil, e
+}
 func (s *Store) Revision(ctx context.Context, source, id string) (model.Revision, error) {
 	var b []byte
 	var r model.Revision
