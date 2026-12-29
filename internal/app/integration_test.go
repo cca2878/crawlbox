@@ -35,6 +35,15 @@ func TestLifecycleRecoveryAndAuthorization(t *testing.T) {
 	}
 	data := t.TempDir()
 	cfg := config.Config{DataDir: data, Credentials: "unused", KopiaConfig: k.Config, Parallel: 1, Sources: []config.Source{{ID: "alpha", Plugin: wasm, SHA256: rt.Sum(b), Config: map[string]any{"message": "initial result", "files": map[string]string{"nested/file.txt": "first bytes", "removed": "old"}}}, {ID: "beta", Plugin: wasm, SHA256: rt.Sum(b), Config: map[string]any{"files": map[string]string{"secret": "beta bytes"}}}}}
+	v2 := os.Getenv("FIXTURE_WASM_V2")
+	if v2 != "" {
+		b2, err := os.ReadFile(v2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Sources[1].Plugin = v2
+		cfg.Sources[1].SHA256 = rt.Sum(b2)
+	}
 	if e = cfg.Validate(); e != nil {
 		t.Fatal(e)
 	}
@@ -82,6 +91,12 @@ func TestLifecycleRecoveryAndAuthorization(t *testing.T) {
 	r = wait("beta")
 	if r.Status != "succeeded" {
 		t.Fatalf("run %+v", r)
+	}
+	if v2 != "" {
+		rev, err := store.Revision(t.Context(), "beta", "latest")
+		if err != nil || rev.Plugin.ABI != 2 || rev.Plugin.Redirects == nil || len(rev.Plugin.Redirects) != 0 {
+			t.Fatalf("ABI 2 revision: %+v %v", rev.Plugin, err)
+		}
 	}
 	first, e := store.Revision(context.Background(), "alpha", "latest")
 	if e != nil {

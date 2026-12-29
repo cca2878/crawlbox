@@ -12,15 +12,12 @@ import (
 	"github.com/cca2878/crawlbox/internal/fileutil"
 	"github.com/cca2878/crawlbox/internal/wire"
 	extism "github.com/extism/go-sdk"
-	"github.com/gobwas/glob"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"github.com/tetratelabs/wazero"
 	"hash"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -99,12 +96,12 @@ type Host struct {
 	entries           []wire.Entry
 	index             map[string]wire.Entry
 	artifactIndex     map[string]wire.Entry
-	hostGlobs         []glob.Glob
+	network           networkAccess
 	mu                sync.Mutex
 	objects           map[string]*Object
 	used              int64
 	candidate         Candidate
-	client            *http.Client
+	transport         *http.Transport
 	slots             chan struct{}
 }
 
@@ -115,66 +112,18 @@ const (
 	maxResponseHeaderBytes = 8 << 10
 )
 
-func NewHost(s config.Source, d wire.Descriptor, dir string, prev Previous, progress func(string)) *Host {
-	h := &Host{Source: s, Descriptor: d, Dir: dir, Previous: prev.Files, PreviousArtifacts: prev.Artifacts, Progress: progress, objects: map[string]*Object{}, candidate: Candidate{Files: map[string]string{}, Artifacts: map[string]string{}, FileEntries: map[string]wire.Entry{}, ArtifactEntries: map[string]wire.Entry{}, Deletes: map[string]bool{}}, slots: make(chan struct{}, s.DownloadParallel)}
+// Plugin keeps the validated, immutable permissions alongside the descriptor.
+type Plugin struct {
+	wire.Descriptor
+	network networkAccess
+}
+
+func (p Plugin) NewHost(s config.Source, dir string, prev Previous, progress func(string)) *Host {
+	h := &Host{Source: s, Descriptor: p.Descriptor, network: p.network, Dir: dir, Previous: prev.Files, PreviousArtifacts: prev.Artifacts, Progress: progress, objects: map[string]*Object{}, candidate: Candidate{Files: map[string]string{}, Artifacts: map[string]string{}, FileEntries: map[string]wire.Entry{}, ArtifactEntries: map[string]wire.Entry{}, Deletes: map[string]bool{}}, slots: make(chan struct{}, s.DownloadParallel)}
 	h.entries = append([]wire.Entry(nil), prev.Entries...)
 	sort.Slice(h.entries, func(i, j int) bool { return h.entries[i].Path < h.entries[j].Path })
 	h.artifactIndex = index(prev.ArtifactEntries)
-	h.hostGlobs = make([]glob.Glob, 0, len(d.Hosts))
-	for _, v := range d.Hosts {
-		// '.' is a separator, so a wildcard covers one label rather than an
-		// arbitrary depth: *.example.com requests api.example.com and not
-		// a.b.example.com, keeping the requested surface as narrow as it reads.
-		if g, e := glob.Compile(v, '.'); e == nil {
-			h.hostGlobs = append(h.hostGlobs, g)
-		}
-	}
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.Proxy = nil
-	tr.ResponseHeaderTimeout = 30 * time.Second
-	tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		host, port, e := net.SplitHostPort(address)
-		if e != nil {
-			return nil, e
-		}
-		ips, e := net.DefaultResolver.LookupIPAddr(ctx, host)
-		if e != nil {
-			return nil, e
-		}
-		// Reaching inward requires an explicit grant in the source. A literal
-		// address is not an exemption: writing the address instead of a name
-		// that resolves to it is the same request, so treating one as safe
-		// leaves the check trivially bypassable.
-		if !h.Source.AllowPrivateTargets {
-			for _, ip := range ips {
-				if ip.IP.IsPrivate() || ip.IP.IsLoopback() || ip.IP.IsLinkLocalUnicast() || ip.IP.IsUnspecified() {
-					return nil, errors.New("private network target denied")
-				}
-			}
-		}
-		var last error
-		for _, ip := range ips {
-			c, e := (&net.Dialer{Timeout: 30 * time.Second}).DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
-			if e == nil {
-				return c, nil
-			}
-			last = e
-		}
-		return nil, last
-	}
-	h.client = &http.Client{Transport: tr, Timeout: 10 * time.Minute, CheckRedirect: func(r *http.Request, via []*http.Request) error {
-		if len(via) >= 5 {
-			return errors.New("redirect limit")
-		}
-		if e := h.allow(r.URL); e != nil {
-			return e
-		}
-		if len(via) > 0 && via[0].URL.Host != r.URL.Host {
-			r.Header.Del("Authorization")
-			r.Header.Del("Cookie")
-		}
-		return nil
-	}}
+	h.transport = upstreamTransport(s.AllowPrivateTargets)
 	return h
 }
 func index(entries []wire.Entry) map[string]wire.Entry {
@@ -184,30 +133,7 @@ func index(entries []wire.Entry) map[string]wire.Entry {
 	}
 	return m
 }
-func (h *Host) Close() { h.client.CloseIdleConnections() }
-func (h *Host) allow(u *url.URL) error {
-	if (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Host == "" {
-		return errors.New("invalid network target")
-	}
-	grant := false
-	for _, v := range h.Source.Hosts {
-		if strings.EqualFold(v, u.Host) {
-			grant = true
-			break
-		}
-	}
-	request := false
-	for _, g := range h.hostGlobs {
-		if g.Match(u.Host) || g.Match(u.Hostname()) {
-			request = true
-			break
-		}
-	}
-	if !grant || !request {
-		return errors.New("network target not authorized")
-	}
-	return nil
-}
+func (h *Host) Close() { h.transport.CloseIdleConnections() }
 func (h *Host) newObject() (string, *Object, error) {
 	f, e := os.CreateTemp(h.Dir, "object-")
 	if e != nil {
@@ -241,13 +167,6 @@ func (h *Host) Call(ctx context.Context, q wire.Request) (wire.Response, error) 
 		}
 		return r, nil
 	case "http":
-		u, e := url.Parse(q.URL)
-		if e != nil {
-			return r, errors.New("invalid URL")
-		}
-		if e = h.allow(u); e != nil {
-			return r, e
-		}
 		method := q.Method
 		if method == "" {
 			method = "GET"
@@ -271,9 +190,9 @@ func (h *Host) Call(ctx context.Context, q wire.Request) (wire.Response, error) 
 			}
 			req.Header.Set(k, v)
 		}
-		resp, e := h.client.Do(req)
+		resp, e := h.fetch(req)
 		if e != nil {
-			return r, errors.New("upstream request failed")
+			return r, e
 		}
 		defer resp.Body.Close()
 		id, o, e := h.newObject()
@@ -709,8 +628,8 @@ func invoke(ctx context.Context, s config.Source, wasm []byte, name string, inpu
 	}
 	return out, nil
 }
-func Load(ctx context.Context, s config.Source) (wire.Descriptor, []byte, error) {
-	var d wire.Descriptor
+func Load(ctx context.Context, s config.Source) (Plugin, []byte, error) {
+	var d Plugin
 	b, e := os.ReadFile(s.Plugin)
 	if e != nil {
 		return d, nil, e
@@ -734,11 +653,15 @@ func Load(ctx context.Context, s config.Source) (wire.Descriptor, []byte, error)
 	if !warm {
 		slog.Info("plugin compiled", "source", s.ID, "elapsed", time.Since(start).Round(time.Millisecond))
 	}
-	if e = json.Unmarshal(out, &d); e != nil {
+	if e = json.Unmarshal(out, &d.Descriptor); e != nil {
 		return d, nil, e
 	}
-	if d.ABI != wire.ABI || !config.ValidID(d.ID) || d.Version == "" {
+	if !config.ValidID(d.ID) || d.Version == "" {
 		return d, nil, errors.New("unsupported plugin descriptor")
+	}
+	d.network, e = prepareNetwork(s, d.Descriptor)
+	if e != nil {
+		return d, nil, e
 	}
 	raw, e := json.Marshal(s.Config)
 	if e != nil {

@@ -27,9 +27,9 @@ import (
 )
 
 type Loaded struct {
-	Config     config.Source
-	Descriptor wire.Descriptor
-	Wasm       []byte
+	Config config.Source
+	rt.Plugin
+	Wasm []byte
 }
 type App struct {
 	Config     config.Config
@@ -285,7 +285,7 @@ func (a *App) perform(r model.Run, control *runControl) {
 	// into thousands of database writes. The final status write carries the
 	// last value, so nothing is lost by skipping intermediate saves.
 	lastProgress := time.Time{}
-	h := rt.NewHost(s.Config, s.Descriptor, objects, inherited, func(p string) {
+	h := s.Plugin.NewHost(s.Config, objects, inherited, func(p string) {
 		r.Progress = p
 		if time.Since(lastProgress) < 5*time.Second {
 			return
@@ -296,7 +296,7 @@ func (a *App) perform(r model.Run, control *runControl) {
 	})
 	defer h.Close()
 	conf, _ := json.Marshal(s.Config.Config)
-	in := wire.Input{ABI: 1, Source: r.Source, Run: r.ID, Config: conf, State: prev.State, PreviousRevision: prev.ID}
+	in := wire.Input{ABI: s.Descriptor.ABI, Source: r.Source, Run: r.ID, Config: conf, State: prev.State, PreviousRevision: prev.ID}
 	progress("正在启动采集插件。")
 	phase.Store("插件执行中")
 	candidate, err := rt.Execute(ctx, s.Config, s.Wasm, in, h)

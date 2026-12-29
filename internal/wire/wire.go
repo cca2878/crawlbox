@@ -2,16 +2,34 @@ package wire
 
 import "encoding/json"
 
-const ABI = 1
+const (
+	ABI  = 1 // Original protocol, retained for plugins without redirect declarations.
+	ABI2 = 2
+)
 const Chunk = 1 << 20
+
+// Redirect grants a host pair. The two sides declare permissions independently.
+type Redirect struct {
+	From string `json:"from" yaml:"from"`
+	To   string `json:"to" yaml:"to"`
+}
+
+// Redirects preserves the distinction between absent (legacy) and [] (deny).
+type Redirects []Redirect
 
 type Descriptor struct {
 	ID           string          `json:"id"`
 	Version      string          `json:"version"`
 	ABI          int             `json:"abi"`
 	Hosts        []string        `json:"hosts"`
+	Redirects    Redirects       `json:"redirects,omitzero"`
 	ConfigSchema json.RawMessage `json:"config_schema"`
 }
+
+func (d Descriptor) Supported() bool {
+	return (d.ABI == ABI && d.Redirects == nil) || d.ABI == ABI2
+}
+
 type Input struct {
 	ABI              int             `json:"abi"`
 	Source           string          `json:"source"`

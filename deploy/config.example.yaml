@@ -16,9 +16,14 @@ sources: []
 #   sha256: <actual SHA-256 of plugin.wasm>
 #   config: {}  # validated by the plugin's schema and validate_config export
 #   hosts: [downloads.example.com]
-#   # Exact host, matched against the URL host including a nonstandard port
-#   # (example.com:8443); no wildcards. A plugin declares its own host patterns,
-#   # where * covers a single label; effective access is the intersection.
+#   # Use exact host[:port] or a DNS regexp like 're:files[1-3]\.example'.
+#   # Omit redirects to check each destination against hosts, or use []
+#   # to deny all redirects. With both sides opting in, public HTTPS reads
+#   # may pass unlisted public nodes before the final host check.
+#   # Other requests require each hop. A 307 or 308 may forward the body.
+#   redirects:
+#     - from: downloads.example.com
+#       to: "*.cdn.example.com"
 #   schedule: "*/30 * * * *"
 #   timezone: UTC
 #   timeout: 2h

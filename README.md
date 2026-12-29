@@ -4,7 +4,7 @@ A self-hosted collection manager with isolated WASM extensions and immutable Kop
 
 ## Development
 
-Read [agent instructions](AGENTS.md), [coding conventions](docs/coding.md), and [ABI v1](docs/protocol.md).
+Read [agent instructions](AGENTS.md), [coding conventions](docs/coding.md), and [ABI 1 and 2](docs/protocol.md).
 
 ```sh
 make check test build
@@ -12,9 +12,14 @@ make integration    # builds fixed Kopia CLI; runs an authenticated real server 
 make vuln
 ```
 
-Requires Go 1.26.12, Linux, make, Python 3, Bash, jq, OpenSSL, util-linux and network access for locked module downloads. Integration tests generate their own local repository, server certificate and test credentials; they do not contact an upstream collection service. Tests without `FIXTURE_WASM`/`KOPIA_BIN` skip the explicit integration cases; `make integration` supplies both. CI executes on native amd64 and arm64 runners. The module path is a local project identity; no GitHub remote is needed to build.
+Requires Go 1.26.12, Linux, make, Python 3, Bash, jq, OpenSSL, util-linux and network access for locked module downloads. Integration tests generate their own local repository, server certificate and test credentials; they do not contact an upstream collection service. The integration target supplies `FIXTURE_WASM`, `FIXTURE_WASM_V2` and `KOPIA_BIN` to exercise both plugin ABIs in one manager. CI executes on native amd64 and arm64 runners. The module path is a local project identity; no GitHub remote is needed to build.
 
 ## Deploy
+
+The manager accepts ABI 1 and ABI 2 plugins. Before upgrading a plugin to
+ABI 2, upgrade the manager, grant the source its [network permissions](docs/protocol.md#network-authorization)
+and pin the new WASM SHA-256. The [example configuration](deploy/config.example.yaml)
+shows an optional redirect rule.
 
 For a new NAS deployment, download [deploy/compose.yaml](deploy/compose.yaml), import it into your NAS container manager, and start the project. Open `http://NAS-IP:8080/ui/` to create the first administrator. Choose the shared image release tag with `CRAWLBOX_VERSION`. Credentials and certificates are generated automatically, and the default named-volume layout requires no directory preparation. Initialize the administrator on your trusted LAN before exposing the service elsewhere.
 

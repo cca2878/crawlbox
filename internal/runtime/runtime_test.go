@@ -16,6 +16,18 @@ import (
 	"time"
 )
 
+func newTestHost(t *testing.T, s config.Source, d wire.Descriptor, dir string, prev Previous, progress func(string)) *Host {
+	t.Helper()
+	if d.ABI == 0 {
+		d.ABI = wire.ABI
+	}
+	n, err := prepareNetwork(s, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return (Plugin{Descriptor: d, network: n}).NewHost(s, dir, prev, progress)
+}
+
 // TestRangedResponseHeaders covers the response side of ranged requests. A
 // plugin can already send Range; without Content-Range coming back it cannot
 // tell where the returned bytes sit in the object, because a partial response
@@ -27,7 +39,7 @@ func TestRangedResponseHeaders(t *testing.T) {
 	}))
 	defer srv.Close()
 	u, _ := url.Parse(srv.URL)
-	h := NewHost(config.Source{Hosts: []string{u.Host}, AllowPrivateTargets: true, StagingBytes: 1024, DownloadParallel: 1},
+	h := newTestHost(t, config.Source{Hosts: []string{u.Host}, AllowPrivateTargets: true, StagingBytes: 1024, DownloadParallel: 1},
 		wire.Descriptor{Hosts: []string{"127.0.0.1"}}, t.TempDir(), Previous{}, nil)
 	defer h.Close()
 	r, e := h.Call(context.Background(), wire.Request{Op: "http", URL: srv.URL,
@@ -63,7 +75,7 @@ func TestResponseHeaderCaps(t *testing.T) {
 	}))
 	defer srv.Close()
 	u, _ := url.Parse(srv.URL)
-	h := NewHost(config.Source{Hosts: []string{u.Host}, AllowPrivateTargets: true, StagingBytes: 1024, DownloadParallel: 1},
+	h := newTestHost(t, config.Source{Hosts: []string{u.Host}, AllowPrivateTargets: true, StagingBytes: 1024, DownloadParallel: 1},
 		wire.Descriptor{Hosts: []string{"127.0.0.1"}}, t.TempDir(), Previous{}, nil)
 	defer h.Close()
 	r, e := h.Call(context.Background(), wire.Request{Op: "http", URL: srv.URL})
@@ -85,7 +97,7 @@ func TestHostConfinementAndQuota(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("oversized")) }))
 	defer srv.Close()
 	u, _ := url.Parse(srv.URL)
-	h := NewHost(config.Source{Hosts: []string{u.Host}, AllowPrivateTargets: true, StagingBytes: 4, DownloadParallel: 1}, wire.Descriptor{Hosts: []string{"127.0.0.1"}}, t.TempDir(), Previous{}, nil)
+	h := newTestHost(t, config.Source{Hosts: []string{u.Host}, AllowPrivateTargets: true, StagingBytes: 4, DownloadParallel: 1}, wire.Descriptor{Hosts: []string{"127.0.0.1"}}, t.TempDir(), Previous{}, nil)
 	defer h.Close()
 	for _, p := range []string{"../x", "/x", "a/../b", "a\\b", ".", "a//b"} {
 		if SafePath(p) {
@@ -106,7 +118,7 @@ func TestHostConfinementAndQuota(t *testing.T) {
 	}
 }
 func TestSealedObjectsAndConflicts(t *testing.T) {
-	h := NewHost(config.Source{AllowPrivateTargets: true, StagingBytes: 1024, DownloadParallel: 1}, wire.Descriptor{}, t.TempDir(), Previous{}, nil)
+	h := newTestHost(t, config.Source{AllowPrivateTargets: true, StagingBytes: 1024, DownloadParallel: 1}, wire.Descriptor{}, t.TempDir(), Previous{}, nil)
 	defer h.Close()
 	ctx := context.Background()
 	r, e := h.Call(ctx, wire.Request{Op: "create"})
@@ -148,7 +160,7 @@ func TestInheritedMetadataComesFromCatalog(t *testing.T) {
 		t.Fatal(e)
 	}
 	committed := wire.Entry{Path: "a.txt", Size: int64(len(body)), SHA256: strings.Repeat("c", 64)}
-	h := NewHost(config.Source{AllowPrivateTargets: true, StagingBytes: 1024, DownloadParallel: 1}, wire.Descriptor{}, dir,
+	h := newTestHost(t, config.Source{AllowPrivateTargets: true, StagingBytes: 1024, DownloadParallel: 1}, wire.Descriptor{}, dir,
 		Previous{Files: files, Entries: []wire.Entry{committed}}, nil)
 	defer h.Close()
 	ctx := context.Background()
@@ -197,7 +209,7 @@ func TestInheritedPagination(t *testing.T) {
 	for _, name := range []string{"c", "a", "b"} {
 		entries = append(entries, wire.Entry{Path: name, Size: 1, SHA256: strings.Repeat(name, 64)})
 	}
-	h := NewHost(config.Source{AllowPrivateTargets: true, StagingBytes: 1, DownloadParallel: 1}, wire.Descriptor{}, t.TempDir(),
+	h := newTestHost(t, config.Source{AllowPrivateTargets: true, StagingBytes: 1, DownloadParallel: 1}, wire.Descriptor{}, t.TempDir(),
 		Previous{Files: t.TempDir(), Entries: entries}, nil)
 	defer h.Close()
 	r, e := h.Call(context.Background(), wire.Request{Op: "list_files", Offset: 1, Limit: 1})
@@ -225,7 +237,7 @@ func TestPrivateTargetsNeedAnExplicitGrant(t *testing.T) {
 
 	// Granting the host authorises which upstream may be reached; it does not
 	// authorise reaching inward.
-	denied := NewHost(grant, desc, t.TempDir(), Previous{}, nil)
+	denied := newTestHost(t, grant, desc, t.TempDir(), Previous{}, nil)
 	defer denied.Close()
 	if _, e := denied.Call(context.Background(), wire.Request{Op: "http", URL: srv.URL}); e == nil {
 		t.Fatal("a literal private address was reached without an explicit grant")
@@ -233,7 +245,7 @@ func TestPrivateTargetsNeedAnExplicitGrant(t *testing.T) {
 
 	allowed := grant
 	allowed.AllowPrivateTargets = true
-	h := NewHost(allowed, desc, t.TempDir(), Previous{}, nil)
+	h := newTestHost(t, allowed, desc, t.TempDir(), Previous{}, nil)
 	defer h.Close()
 	r, e := h.Call(context.Background(), wire.Request{Op: "http", URL: srv.URL})
 	if e != nil || r.Status != http.StatusOK {
@@ -248,7 +260,7 @@ func TestStagedObjectsPrecomputeDigest(t *testing.T) {
 	}))
 	defer srv.Close()
 	u, _ := url.Parse(srv.URL)
-	h := NewHost(config.Source{Hosts: []string{u.Host}, AllowPrivateTargets: true, StagingBytes: 1024, DownloadParallel: 1},
+	h := newTestHost(t, config.Source{Hosts: []string{u.Host}, AllowPrivateTargets: true, StagingBytes: 1024, DownloadParallel: 1},
 		wire.Descriptor{Hosts: []string{"127.0.0.1"}}, t.TempDir(), Previous{}, nil)
 	defer h.Close()
 	ctx := context.Background()

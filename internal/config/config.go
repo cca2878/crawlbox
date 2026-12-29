@@ -4,13 +4,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"github.com/robfig/cron/v3"
-	"go.yaml.in/yaml/v3"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/cca2878/crawlbox/internal/wire"
+	"github.com/robfig/cron/v3"
+	"go.yaml.in/yaml/v3"
 )
 
 type KopiaUIProxy struct {
@@ -37,6 +39,7 @@ type Source struct {
 	SHA256           string         `yaml:"sha256"`
 	Config           map[string]any `yaml:"config"`
 	Hosts            []string       `yaml:"hosts"`
+	Redirects        wire.Redirects `yaml:"redirects,omitempty"`
 	Schedule         string         `yaml:"schedule"`
 	Timezone         string         `yaml:"timezone"`
 	Timeout          time.Duration  `yaml:"timeout"`
@@ -44,6 +47,7 @@ type Source struct {
 	StagingBytes     int64          `yaml:"staging_bytes"`
 	StateBytes       int            `yaml:"state_bytes"`
 	DownloadParallel int            `yaml:"download_parallel"`
+	network          *Network
 	// AllowPrivateTargets permits addresses inside private, loopback or
 	// link-local space. It is off by default: a public name resolving inward is
 	// the shape server-side request forgery takes, and granting a host is about
@@ -64,6 +68,33 @@ func Load(path string) (Config, error) {
 	d.KnownFields(true)
 	if e = d.Decode(&c); e != nil {
 		return c, e
+	}
+	// yaml.v3 skips typed fields for null. Inspect the original nodes so a
+	// null list cannot silently turn into permission to use legacy rules.
+	var shape struct {
+		Sources []struct {
+			Redirects yaml.Node `yaml:"redirects"`
+		} `yaml:"sources"`
+	}
+	if err := yaml.Unmarshal(b, &shape); err != nil {
+		return c, err
+	}
+	for i, s := range shape.Sources {
+		node := &s.Redirects
+		if node.Kind == 0 {
+			continue
+		}
+		if node.Kind == yaml.AliasNode {
+			node = node.Alias
+		}
+		if node.Kind != yaml.SequenceNode {
+			return c, fmt.Errorf("sources[%d].redirects must be a list", i)
+		}
+		for j, item := range node.Content {
+			if item.ShortTag() != "!!map" {
+				return c, fmt.Errorf("sources[%d].redirects[%d] must be a mapping", i, j)
+			}
+		}
 	}
 	return c, c.Validate()
 }
@@ -151,10 +182,8 @@ func (c *Config) Validate() error {
 				return e
 			}
 		}
-		for _, h := range s.Hosts {
-			if h == "" || strings.ContainsAny(h, "/*?#@") {
-				return fmt.Errorf("hosts must be exact host[:port]")
-			}
+		if s.network, e = compileNetwork(s.Hosts, s.Redirects); e != nil {
+			return fmt.Errorf("sources[%d] (%s).%w", i, s.ID, e)
 		}
 		if _, e = json.Marshal(s.Config); e != nil {
 			return e

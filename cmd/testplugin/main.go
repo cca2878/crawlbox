@@ -27,9 +27,21 @@ func call(q wire.Request) (wire.Response, error) {
 	return r, e
 }
 
+// The integration suite runs both revisions in one manager.
+var fixtureABI = "1"
+
+func descriptor() wire.Descriptor {
+	d := wire.Descriptor{ID: "fixture", Version: "1.0.0", ABI: wire.ABI, ConfigSchema: json.RawMessage(`{"type":"object"}`)}
+	if fixtureABI == "2" {
+		d.ABI = wire.ABI2
+		d.Redirects = wire.Redirects{}
+	}
+	return d
+}
+
 //go:wasmexport describe
 func describe() int32 {
-	_ = pdk.OutputJSON(wire.Descriptor{ID: "fixture", Version: "1.0.0", ABI: 1, ConfigSchema: json.RawMessage(`{"type":"object"}`)})
+	_ = pdk.OutputJSON(descriptor())
 	return 0
 }
 
@@ -41,6 +53,10 @@ func run() int32 {
 	var in wire.Input
 	if e := pdk.InputJSON(&in); e != nil {
 		pdk.SetError(e)
+		return 1
+	}
+	if in.ABI != descriptor().ABI {
+		pdk.SetError(errors.New("run ABI does not match descriptor"))
 		return 1
 	}
 	var cfg struct {
